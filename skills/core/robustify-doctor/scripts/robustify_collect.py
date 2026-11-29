@@ -825,9 +825,115 @@ def c_config():
          if (H / "profiles").is_dir() else 0)
 
 # ---------------------------------------------------------------- backups
+# hermes-backup.sh (the fleet restic job) writes ~/.hermes/backup/logs/{archive,raw}.log
+# and ~/.hermes/backup/status*.json. The *backup*.log glob below never matched them,
+# so on hosts where it was the ONLY backup, BACKUPS came back empty every run and a
+# dead nightly backup would have been invisible. These facts cover every destination
+# the job writes to (a host can back up to several buckets in sequence).
+_RUN_START = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] archive: staging sqlite")
+_RUN_DEST = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] archive: backing up -> (\S+)")
+_RUN_DONE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] done archive=(.+?) raw=")
+
+
+def parse_archive_runs(lines):
+    """Split an archive.log tail into runs: [(destination or None, result or None)].
+    result None means the run never reached its terminal line (killed or still going)."""
+    runs, cur = [], None
+    for line in lines:
+        if _RUN_START.match(line):
+            if cur is not None:
+                runs.append(cur)
+            cur = [None, None]
+            continue
+        if cur is None:
+            continue
+        m = _RUN_DEST.match(line)
+        if m:
+            cur[0] = m.group(1)
+            continue
+        m = _RUN_DONE.match(line)
+        if m:
+            cur[1] = m.group(1).strip()
+            runs.append(cur)
+            cur = None
+    if cur is not None:
+        runs.append(cur)
+    return [tuple(r) for r in runs]
+
+
+def summarize_archive_runs(runs):
+    """Per destination: last result and consecutive trailing non-ok runs.
+    Also the trailing failure streak across ALL runs, which catches failures that
+    happen before a destination is logged (e.g. staging failures)."""
+    per = {}
+    for dest, result in runs:
+        key = dest or "unknown-destination"
+        d = per.setdefault(key, {"runs": 0, "last": None, "trail": 0})
+        d["runs"] += 1
+        d["last"] = result or "incomplete"
+        d["trail"] = 0 if result == "ok" else d["trail"] + 1
+    overall = 0
+    for _, result in reversed(runs):
+        if result == "ok":
+            break
+        overall += 1
+    return per, overall
+
+
+def _short_dest(repo):
+    # s3:s3.us-east-2.amazonaws.com/<bucket>/<prefix> -> <bucket>/<prefix>
+    return re.sub(r"^s3:[^/]+/", "", repo)
+
+
+def hermes_backup_facts(now=None):
+    now = now or time.time()
+    roots = []
+    for r in (H / "backup", HOME / ".hermes" / "backup"):
+        if r not in roots and r.is_dir():
+            roots.append(r)
+    for root in roots:
+        log = root / "logs" / "archive.log"
+        if log.is_file():
+            try:
+                with log.open("rb") as f:
+                    f.seek(max(0, os.fstat(f.fileno()).st_size - 400_000))
+                    lines = f.read().decode(errors="replace").splitlines()
+            except OSError as e:
+                fact("hermes_backup_archive_log", f"unreadable ({e.strerror})")
+                lines = []
+            runs = parse_archive_runs(lines)
+            per, overall = summarize_archive_runs(runs)
+            fact("hermes_backup_archive_log_age_h", f"{(now - log.stat().st_mtime) / 3600:.1f}")
+            fact("hermes_backup_archive_runs_in_window", len(runs))
+            fact("hermes_backup_archive_consecutive_failed_runs_any_dest", overall)
+            for dest, d in sorted(per.items()):
+                tag = _short_dest(dest)
+                fact(f"hermes_backup_archive[{tag}]",
+                     f"last={d['last']} consecutive_failures={d['trail']} runs={d['runs']}")
+        # status*.json carries the only real date (the log has time-of-day only).
+        # The run age is how a job that stopped running at all shows up.
+        for st in sorted(root.glob("status*.json")):
+            try:
+                s = json.loads(st.read_text())
+            except Exception as e:
+                fact(f"hermes_backup_{st.stem}", f"unreadable ({str(e)[:40]})")
+                continue
+            if s.get("mode") not in ("archive", "all"):
+                continue
+            try:
+                fin = datetime.fromisoformat(str(s.get("finished", "")).replace("Z", "+00:00"))
+                age = f"{(now - fin.timestamp()) / 3600:.1f}h"
+            except Exception:
+                age = "unknown"
+            fact(f"hermes_backup_{st.stem}",
+                 f"archive_ok={str(s.get('archive_ok')).lower()} result={s.get('archive')} "
+                 f"exit={s.get('exit')} finished_ago={age}")
+
+
 @collector
 def c_backups():
     section("BACKUPS")
+    hermes_backup_facts()
     # A backup that has never been verified is a hope. On one real host a nightly
     # cortex backup failed 573 consecutive times over ~10 weeks and nothing noticed,
     # because the launchd job's exit code was never read by anything. Consecutive

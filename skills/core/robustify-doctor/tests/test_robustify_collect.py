@@ -204,6 +204,54 @@ def test_immutable_read_only_warns_when_a_wal_actually_exists():
         live.close()
 
 
+def test_archive_log_parsing_tracks_each_destination():
+    """hermes-backup.sh archive.log: one block per run, possibly several destinations a night.
+
+    The *backup*.log glob never matched archive.log, so a host whose only backup was this
+    job reported an empty BACKUPS section every hour. Each destination needs its own
+    consecutive-failure count, and a run that never logged its destination (staging died)
+    must still count toward the overall streak.
+    """
+    log = """[09:00:02] archive: staging sqlite
+  staged 20/20 db file(s)
+[09:00:13] archive: backing up -> s3:s3.amazonaws.com/main-bucket/agent
+snapshot aaaa saved
+[09:00:24] done archive=ok raw=skipped
+[09:00:02] archive: staging sqlite
+[09:00:44] archive: backing up -> s3:s3.us-east-2.amazonaws.com/owner-bucket/agent
+[09:01:10] done archive=backup failed raw=skipped
+[09:01:14] archive: staging sqlite
+[09:01:45] archive: backing up -> s3:s3.amazonaws.com/main-bucket/agent
+[09:02:13] done archive=ok raw=skipped
+[both] ewoc_rc=1 main_rc=0
+[09:00:02] archive: staging sqlite
+[09:00:44] archive: backing up -> s3:s3.us-east-2.amazonaws.com/owner-bucket/agent
+[09:01:10] done archive=backup failed raw=skipped
+[09:01:14] archive: staging sqlite
+[09:01:20] done archive=sqlite staging failed raw=skipped
+""".splitlines()
+    runs = rc.parse_archive_runs(log)
+    assert len(runs) == 5, runs
+    per, overall = rc.summarize_archive_runs(runs)
+    owner = per["s3:s3.us-east-2.amazonaws.com/owner-bucket/agent"]
+    main = per["s3:s3.amazonaws.com/main-bucket/agent"]
+    assert owner["trail"] == 2 and owner["last"] == "backup failed", owner
+    assert main["trail"] == 0 and main["last"] == "ok", main
+    assert per["unknown-destination"]["last"] == "sqlite staging failed"
+    assert overall == 2, overall
+    # all-healthy log must read zero failures (the check must be able to pass)
+    healthy = log[:5]
+    per2, overall2 = rc.summarize_archive_runs(rc.parse_archive_runs(healthy))
+    assert overall2 == 0 and all(d["trail"] == 0 for d in per2.values()), per2
+
+
+def test_archive_run_cut_off_mid_way_counts_as_incomplete():
+    log = ["[09:00:02] archive: staging sqlite",
+           "[09:00:13] archive: backing up -> s3:s3.amazonaws.com/b/a"]
+    per, overall = rc.summarize_archive_runs(rc.parse_archive_runs(log))
+    assert per["s3:s3.amazonaws.com/b/a"]["last"] == "incomplete" and overall == 1
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
