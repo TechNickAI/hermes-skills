@@ -200,6 +200,15 @@ disambiguating fact in each case — use it.
    `consecutive_failures: 0` with a recent `last_success_hours_ago` is healthy no matter
    how ugly the lifetime failure count looks.
 
+1. **Fleet `hermes-backup.sh` archives report per destination.** `hermes_backup_archive[<bucket>/<prefix>]`
+   gives each bucket's last result and consecutive failures. A host backing up to two buckets
+   has two rows, and one failing while the other succeeds is a real finding.
+   `..._consecutive_failed_runs_any_dest` also counts runs that died before naming a
+   destination. The archive log has time of day only, so use `hermes_backup_status*`
+   `finished_ago` to see if the nightly job stopped running at all: over ~26h with no new
+   run is a failure even when every logged run was ok. An empty BACKUPS section is
+   UNKNOWN coverage, never "backups fine".
+
 1. **`stale_immutable_reads` in the self-health section invalidates conclusions.** It
    means a database could only be opened with `immutable=1`, which ignores the `-wal`
    file. Anything derived from that database may reflect a pre-checkpoint image — re-run
