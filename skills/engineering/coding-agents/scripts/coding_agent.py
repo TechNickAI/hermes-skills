@@ -116,6 +116,8 @@ class _spawning:
 def _on_signal(signum, _frame):
     # Runs in the main thread. Mark the stop, kill every live worker (panel seats run in
     # other threads and cannot receive this exception), then unwind the main thread.
+    if _STOP.is_set():
+        return  # already stopping: a second signal must not abort the teardown in progress
     _STOP.set()
     _kill_all_live()
     if _SPAWNING[0]:
@@ -784,6 +786,24 @@ _LIVE: Dict[int, subprocess.Popen] = {}
 _LIVE_LOCK = threading.RLock()
 
 
+# run_id -> finish() for runs whose ledger row is still "running".
+_OPEN_RUNS: Dict[str, Any] = {}
+# Held for a whole finish(): the interrupt backstop waits for a seat that is mid-write
+# instead of exiting under it and leaving the row "running".
+_FINISH_LOCK = threading.RLock()
+
+
+def _finalize_open(reason: str) -> None:
+    with _FINISH_LOCK:
+        pending = list(_OPEN_RUNS.items())
+    for run_id, fin in pending:
+        try:
+            fin({"status": "failed", "failure_class": "interrupted",
+                 "detail": f"orchestrator got {reason}; worker process tree killed", "duration_s": None})
+        except Exception:
+            pass
+
+
 def _kill_all_live() -> None:
     procs = list(_LIVE.values())  # dict copy is atomic under the GIL; no lock in a signal path
     killers = [threading.Thread(target=_kill_tree, args=(p,), daemon=True) for p in procs]
@@ -859,12 +879,16 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     timed_out = False
     # agy enforces --print-timeout itself and reports CANCELED; give it a short grace
     # period to write its result event. The others are killed at the deadline.
-    deadline = timeout + (20 if agent == "agy" else 0)
+    deadline = time.time() + timeout + (20 if agent == "agy" else 0)
     try:
-        proc.wait(timeout=deadline)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(proc)
+        while proc.poll() is None:
+            if _STOP.is_set():
+                raise Interrupted("stopped")
+            if time.time() >= deadline:
+                timed_out = True
+                _kill_tree(proc)
+                break
+            time.sleep(0.2)
     except (KeyboardInterrupt, Interrupted):
         _kill_tree(proc)
         raise
@@ -966,9 +990,16 @@ def run_one(agent: str, mode: str, args: argparse.Namespace, brief: str,
                            "cwd": str(cwd), "model": args.model, "effort": args.effort,
                            "brief_tokens": estimate_tokens(brief), "run_dir": str(run_dir),
                            "status": "running"}
-    ledger_write(row)
 
     def finish(res: Dict[str, Any]) -> Dict[str, Any]:
+        with _FINISH_LOCK:
+            if run_id not in _OPEN_RUNS:
+                return res  # already finalized (by the interrupt backstop)
+            out = _finish(res)
+            _OPEN_RUNS.pop(run_id, None)
+            return out
+
+    def _finish(res: Dict[str, Any]) -> Dict[str, Any]:
         res.setdefault("run_id", run_id)
         res.setdefault("agent", agent)
         res.setdefault("mode", mode)
@@ -993,6 +1024,9 @@ def run_one(agent: str, mode: str, args: argparse.Namespace, brief: str,
                                                       indent=2, default=str), encoding="utf-8")
         return res
 
+    with _FINISH_LOCK:  # the row exists only while someone is bound to finalize it
+        ledger_write(row)
+        _OPEN_RUNS[run_id] = finish
     try:
         blocked = preflight(agent, args)  # also on resume: billing must be re-checked each run
         if blocked:
@@ -1046,6 +1080,10 @@ def _run_body(agent: str, mode: str, args: argparse.Namespace, brief: str,
     ledger_write(row)
 
     facts = repo_facts(cwd, args.base if mode == "review" else None)
+    if mode == "review" and args.base and facts.get("is_git") and not facts.get("base_sha"):
+        return finish({"status": "failed", "failure_class": "bad_base", "duration_s": 0,
+                       "detail": f"--base {args.base} does not resolve to a common ancestor of HEAD in "
+                                 f"{cwd}; fetch it or pass a ref that exists (e.g. origin/main)"})
     facts["origin_dirty"] = origin_dirty
     if resume:
         prompt = brief.strip() + "\n\n" + RETURN_FOOTER[mode]
@@ -1172,16 +1210,18 @@ def cmd_review(args: argparse.Namespace) -> int:
                           "detail": repr(exc), "exit_code": EXIT_FAILED, "run_dir": ""}
 
     threads = [threading.Thread(target=worker, args=(a,), daemon=True) for a in agents]
-    for t in threads:
-        t.start()
     try:
+        for t in threads:
+            t.start()
         for t in threads:
             while t.is_alive():
                 t.join(timeout=0.5)
-    except Interrupted:
+    except Interrupted as exc:
         _kill_all_live()
         for t in threads:
-            t.join(timeout=15)  # seats finalize their own ledger rows as "interrupted"
+            if t.is_alive():
+                t.join(timeout=15)  # seats finalize their own ledger rows as "interrupted"
+        _finalize_open(str(exc) or "a stop signal")
         print("review panel interrupted; all workers stopped", file=sys.stderr)
         return EXIT_FAILED
     ordered = [results[a] for a in agents]
@@ -1386,8 +1426,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    except (KeyboardInterrupt, Interrupted):
+    except (KeyboardInterrupt, Interrupted) as exc:
+        _STOP.set()
         _kill_all_live()
+        _finalize_open(str(exc) or "an interrupt")
         return 130
     except BrokenPipeError:
         return EXIT_OK

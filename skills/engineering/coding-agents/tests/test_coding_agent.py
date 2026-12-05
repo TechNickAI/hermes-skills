@@ -345,6 +345,31 @@ def main() -> int:
                   f"rc={p.returncode} left={left} stuck={stuck} err={err[-300:]}")
     (bindir / "fake.json").write_text(json.dumps({"mode": "ok", "log": env["FAKE_LOG"]}))
 
+    for pair in ((_sig2.SIGTERM, _sig2.SIGINT), (_sig2.SIGTERM, _sig2.SIGTERM)):
+        (bindir / "fake.json").write_text(json.dumps({"mode": "hang", "log": env["FAKE_LOG"]}))
+        p = subprocess.Popen([sys.executable, str(SCRIPT), "review", "--agents", "claude,codex,agy", "--prompt",
+                              "x", "--cwd", str(repo), "--timeout", "120"], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        _t2.sleep(3)
+        p.send_signal(pair[0])
+        p.send_signal(pair[1])
+        try:
+            out, err = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+        _t2.sleep(2)
+        left = subprocess.run(["pgrep", "-f", str(bindir)], capture_output=True, text=True).stdout.strip()
+        rows = json.loads(ca(env, "runs", "--json").stdout)
+        stuck = [x["id"] for x in rows if x["status"] == "running"]
+        check(f"double signal {pair[0].name}+{pair[1].name}: nothing left running, no traceback",
+              not left and not stuck and "Traceback" not in err, f"rc={p.returncode} stuck={stuck} err={err[-300:]}")
+    (bindir / "fake.json").write_text(json.dumps({"mode": "ok", "log": env["FAKE_LOG"]}))
+
+    r = ca(env, "run", "codex", "--base", "no-such-ref", "--prompt", "x", "--cwd", str(repo))
+    check("unresolvable --base fails before launching the worker", r.returncode == 4 and "bad_base" in r.stdout,
+          r.stdout + r.stderr)
+
     ip = root / "inplace"
     subprocess.run(["git", "clone", "-q", str(repo), str(ip)], check=True)
     r = ca(env, "run", "codex", "--mode", "task", "--in-place", "--prompt", "x", "--cwd", str(ip), "--json")

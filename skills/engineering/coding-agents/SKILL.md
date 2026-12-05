@@ -13,7 +13,16 @@ metadata:
     requires:
       - At least one of the claude, codex or agy CLIs, installed and signed in
       - git
-    tags: [coding-agent, claude-code, codex, antigravity, code-review, delegation, worktree]
+    tags:
+      [
+        coding-agent,
+        claude-code,
+        codex,
+        antigravity,
+        code-review,
+        delegation,
+        worktree,
+      ]
     related_skills: [multi-review]
 ---
 
@@ -91,13 +100,13 @@ setup before it reads your brief, and starts with none of your memory or convers
 Do not use a CLI just to reach a model. Your normal model routing already does that,
 with fallback and logging.
 
-| Job | Best fit |
-| --- | --- |
-| Independent review of a real diff | `review` panel, excluding the author's family |
-| Self-contained implementation with tests | `run <agent> --mode task` |
-| Bug you can reproduce in the repo | `run <agent> --mode review` with a debug brief |
-| Critique of a plan or design you can paste | plain subagent; CLI only if it must read code |
-| Long multi-step work needing your memory/tools | do it yourself or with your own subagents |
+| Job                                            | Best fit                                       |
+| ---------------------------------------------- | ---------------------------------------------- |
+| Independent review of a real diff              | `review` panel, excluding the author's family  |
+| Self-contained implementation with tests       | `run <agent> --mode task`                      |
+| Bug you can reproduce in the repo              | `run <agent> --mode review` with a debug brief |
+| Critique of a plan or design you can paste     | plain subagent; CLI only if it must read code  |
+| Long multi-step work needing your memory/tools | do it yourself or with your own subagents      |
 
 ## The context contract: this is where it works or fails
 
