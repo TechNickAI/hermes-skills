@@ -148,6 +148,7 @@ def state_root() -> Path:
         root = Path(os.environ["HERMES_HOME"]) / "coding-agents"
     else:
         root = real_home() / ".hermes" / "coding-agents"
+    root = root.expanduser().resolve()  # children run in other cwds; relative paths would split
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -276,14 +277,15 @@ def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
 # --------------------------------------------------------------------------- doctor
 
 
-def inspect_agent(agent: str, allow_metered: bool = False) -> Dict[str, Any]:
+def inspect_agent(agent: str, allow_metered: bool = False,
+                  passthrough: Optional[List[str]] = None) -> Dict[str, Any]:
     """Cheap, no-model-call readiness check. status: ready | unavailable | unknown."""
     info: Dict[str, Any] = {"agent": agent, "label": LABEL[agent], "family": FAMILY[agent]}
     binary = find_binary(agent)
     if not binary:
         info.update(status="unavailable", reason="not installed")
         return info
-    env = child_env(agent, allow_metered, [])
+    env = child_env(agent, allow_metered, passthrough or [])
     info["binary"] = binary
     rc, out, err = quick([binary, "--version"], env, timeout=20)
     info["version"] = (out or err).strip().splitlines()[0] if (out or err).strip() else "?"
@@ -970,7 +972,7 @@ def read_brief(args: argparse.Namespace) -> str:
 
 
 def preflight(agent: str, args: argparse.Namespace) -> Optional[Dict[str, Any]]:
-    info = inspect_agent(agent, args.allow_metered)
+    info = inspect_agent(agent, args.allow_metered, getattr(args, "pass_env", None) or [])
     if info.get("status") == "unavailable":
         if getattr(args, "retry", False) and info.get("cached_failure"):
             return None  # --retry bypasses only a remembered failure, never a billing check

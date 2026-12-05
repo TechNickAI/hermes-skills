@@ -537,9 +537,9 @@ skills:
   size:
     files: 4
     bytes_skill_md: 13959
-    bytes_total: 104811
+    bytes_total: 105465
     approx_tokens_skill_md: 3490
-    approx_tokens_total: 26203
+    approx_tokens_total: 26366
   tags:
   - coding-agent
   - claude-code

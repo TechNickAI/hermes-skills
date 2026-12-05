@@ -366,6 +366,12 @@ def main() -> int:
               not left and not stuck and "Traceback" not in err, f"rc={p.returncode} stuck={stuck} err={err[-300:]}")
     (bindir / "fake.json").write_text(json.dumps({"mode": "ok", "log": env["FAKE_LOG"]}))
 
+    rel = subprocess.run([sys.executable, str(SCRIPT), "run", "codex", "--prompt", "x", "--cwd", str(repo)],
+                         env=dict(env, CODING_AGENTS_HOME="relstate"), cwd=str(root), capture_output=True, text=True,
+                         timeout=120)
+    check("relative CODING_AGENTS_HOME works when --cwd differs", rel.returncode == 0
+          and (root / "relstate" / "runs").is_dir(), rel.stdout[-300:] + rel.stderr[-300:])
+
     r = ca(env, "run", "codex", "--base", "no-such-ref", "--prompt", "x", "--cwd", str(repo))
     check("unresolvable --base fails before launching the worker", r.returncode == 4 and "bad_base" in r.stdout,
           r.stdout + r.stderr)
