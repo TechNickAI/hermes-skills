@@ -295,6 +295,19 @@ differentiator — say so out loud), `unsupported` (never recommend it in Claude
 - **Size:** 22,656 B body, loaded when the skill triggers (~5,664 tokens); 46,560 B across 7 file(s) total
 - **Path:** `skills/engineering/address-pr-comments`
 
+## coding-agents
+
+- **Pack:** engineering
+- **Scope:** solo
+- **What it does:** One script runs any of them headless with a brief, read-only or in a worktree, and skips agents that are missing or logged out.
+- **Use when:** handing coding work, code review, debugging, or a second opinion to Claude Code, Codex CLI, or Antigravity CLI.
+- **Prerequisites:** At least one of the claude, codex or agy CLIs, installed and signed in, git
+- **Works without setup:** No
+- **Compatibility:** Agent Skills standard
+- **Claude:** native — Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
+- **Size:** 11,915 B body, loaded when the skill triggers (~2,979 tokens); 0 B across 0 file(s) total
+- **Path:** `skills/engineering/coding-agents`
+
 ## diagram-rendering
 
 - **Pack:** engineering

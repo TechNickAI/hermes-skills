@@ -159,6 +159,7 @@ against reality before reporting. That discipline is baked into the skill.
 | `vendor-switch-check`           | Falsify the claimed advantage before you migrate: verify it on your plan, measure it, price the switch       | —                                                          |
 | `writing-for-non-engineers`     | Write the status report or incident summary so a non-technical reader gets it in two sentences               | —                                                          |
 | `scheduled-job-runner`          | Run scheduled Python jobs with a real exit-code contract instead of hoping cron picked the right interpreter | —                                                          |
+| `coding-agents`                 | Hand coding, review, or debugging to Claude Code, Codex, or Antigravity with a good brief, in a worktree     | one of `claude` / `codex` / `agy`, signed in; git          |
 
 ### `productivity` — documents, comms, scheduling
 

@@ -357,6 +357,8 @@ REQUIREMENT_KEYS = {
     "Python 3.9+ (stdlib only, no third-party packages)": "Python 3.9+",
     "Read access to the target agent's HERMES_HOME": "HERMES_HOME",
     "gh CLI, authenticated": "`gh` CLI",
+    "At least one of the claude, codex or agy CLIs, installed and signed in": "`claude`",
+    "git": "git",
     "chromium binary on PATH (or CHROMIUM_BIN) for local rasterize": "chromium",
     "network access to a Kroki host (KROKI_BASE) and QuickChart (QUICKCHART_BASE)": [
         "Kroki",
