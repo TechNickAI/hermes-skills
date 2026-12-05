@@ -300,7 +300,7 @@ def inspect_agent(agent: str, allow_metered: bool = False) -> Dict[str, Any]:
     st = get_agent_state(agent)
     if st and st["until_epoch"] and st["until_epoch"] > time.time() and info.get("status") == "ready":
         info.update(status="unavailable", cached_failure=True,
-                    reason=f"last run {st['updated_at']} failed: {st['status']}: {st['detail'][:200]} "
+                    reason=f"last run {st['updated_at']} failed: {st['status']}: {' '.join(st['detail'].split())[:200]} "
                            f"(rechecked automatically when that expires, or pass --retry)")
     return info
 
@@ -333,6 +333,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 p = r["probe"]
                 print(f"        probe: {p['status']} in {p['duration_s']}s"
                       + (f" ({p['failure_class']})" if p['status'] != 'ok' else ""))
+        ready = [r["agent"] for r in rows if r.get("status") == "ready"]
+        if not shutil.which("git"):
+            print("WARNING: git is not on PATH; task mode needs it (review mode works without).")
+        if ready:
+            fams = sorted({FAMILY[a] for a in ready})
+            print(f"usable: {', '.join(ready)}  (model families: {', '.join(fams)})")
+        else:
+            print(f"usable: none. {NO_AGENT_HINT}")
         print(f"state: {state_root()}")
     return EXIT_OK if any(r.get("status") == "ready" for r in rows) else EXIT_UNAVAILABLE
 
@@ -823,7 +831,17 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
 # --------------------------------------------------------------------------- run
 
 
+# Order tried by `auto`: the default first choice for coding work, then the others.
+AUTO_ORDER = ("codex", "claude", "agy")
+
+NO_AGENT_HINT = ("No coding-agent CLI is usable on this machine. Do the work with your own "
+                 "subagent or model instead: the brief you wrote works unchanged as a "
+                 "delegation goal. Run `doctor` to see what each CLI needs.")
+
+
 def parse_agents(value: str) -> List[str]:
+    if value.strip() == "auto":
+        return list(AUTO_ORDER)
     agents = [a.strip() for a in value.split(",") if a.strip()]
     bad = [a for a in agents if a not in AGENTS]
     if bad:
@@ -1001,9 +1019,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise SystemExit(f"no resumable run {args.resume!r} (need a finished run with a session id)")
         args.agent, args.mode = resume_row["agent"], resume_row["mode"]
         args.cwd = resume_row["worktree"] or resume_row["cwd"]
-    if not args.agent:
-        raise SystemExit("run needs an agent (claude, codex or agy) or --resume RUN_ID")
-    agents = parse_agents(args.agent)
+    agents = parse_agents(args.agent or "auto")
     brief = read_brief(args)
     warn_brief(brief)
     last: Dict[str, Any] = {}
@@ -1014,7 +1030,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             break
         print(f"{agent} unavailable ({res.get('failure_class')}: {(res.get('detail') or '')[:160]}); "
               f"falling through to {agents[i + 1]}", file=sys.stderr)
-    print(json.dumps(last, indent=2, default=str) if args.json else render(last, args.max_chars))
+    if last.get("status") == "unavailable":
+        last["fallback"] = NO_AGENT_HINT
+    if args.json:
+        print(json.dumps(last, indent=2, default=str))
+    else:
+        print(render(last, args.max_chars))
+        if last.get("fallback"):
+            print(f"\n{NO_AGENT_HINT}")
     return last["exit_code"]
 
 
@@ -1056,6 +1079,11 @@ def cmd_review(args: argparse.Namespace) -> int:
         for r in ok:
             print(render(r, args.max_chars))
             print()
+        if not ok and all(r["status"] == "unavailable" for r in ordered):
+            print(NO_AGENT_HINT)
+        elif len(fams) == 1:
+            print(f"Only one model family ({fams[0]}) completed: this is a single-family review. "
+                  "Add a second opinion from your own subagent on a different model if it matters.")
         print("Treat every finding as a claim to verify against the code, not as a fact.")
     return EXIT_OK if ok else (EXIT_UNAVAILABLE if all(r["status"] == "unavailable" for r in ordered) else EXIT_FAILED)
 
@@ -1196,7 +1224,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(func=cmd_doctor)
 
     r = sub.add_parser("run", help="run one agent (comma list = fall through on unavailable)")
-    r.add_argument("agent", nargs="?", help="claude | codex | agy, or a fallback list like codex,claude")
+    r.add_argument("agent", nargs="?", default="auto",
+                   help="claude | codex | agy, a fallback list like codex,claude, or auto (default: "
+                        "first usable of codex, claude, agy)")
     r.add_argument("--mode", choices=("review", "task"), default="review")
     r.add_argument("--in-place", action="store_true", help="task mode: edit the checkout itself instead of a new worktree")
     r.add_argument("--resume", metavar="RUN_ID", help="continue an earlier run's session with a follow-up brief")
@@ -1204,7 +1234,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=cmd_run)
 
     v = sub.add_parser("review", help="review panel across agents, in parallel")
-    v.add_argument("--agents", default="claude,codex,agy")
+    v.add_argument("--agents", default="claude,codex,agy", help="comma list, or auto (all three)")
     v.add_argument("--exclude-family", choices=sorted(set(FAMILY.values())),
                    help="drop the author's own family (anthropic|openai|google)")
     common(v)

@@ -101,7 +101,7 @@ def setup() -> tuple[Path, dict]:
     subprocess.run(g + ["commit", "-qm", "init"], cwd=repo, check=True)
     env = dict(os.environ)
     env.update(CODING_AGENTS_HOME=str(root / "state"), CODING_AGENTS_USER_HOME=str(root),
-               FAKE_LOG=str(root / "calls.jsonl"), OPENAI_API_KEY="sk-test", ANTHROPIC_API_KEY="sk-ant",
+               FAKE_LOG=str(root / "calls.jsonl"), FAKE_BINDIR=str(bindir), OPENAI_API_KEY="sk-test", ANTHROPIC_API_KEY="sk-ant",
                PARENT_SECRET="do-not-leak", CODEX_API_KEY="sk-codex", CLAUDE_CODE_OAUTH_TOKEN="oat",
                SSH_AUTH_SOCK="/tmp/agent.sock")
     for n in ("claude", "codex", "agy"):
@@ -111,7 +111,7 @@ def setup() -> tuple[Path, dict]:
 
 
 def ca(env: dict, *args: str, mode: str = "ok") -> subprocess.CompletedProcess:
-    bindir = Path(env["CODING_AGENTS_CLAUDE_BIN"]).parent
+    bindir = Path(env["FAKE_BINDIR"])
     (bindir / "fake.json").write_text(json.dumps({"mode": mode, "log": env["FAKE_LOG"]}))
     return subprocess.run([sys.executable, str(SCRIPT), *args], env=env,
                           capture_output=True, text=True, timeout=120)
@@ -211,7 +211,7 @@ def main() -> int:
     check("hang -> exit 5 timeout", r.returncode == 5, r.stdout + r.stderr)
 
     import signal as _sig, time as _t
-    bindir = Path(env["CODING_AGENTS_CLAUDE_BIN"]).parent
+    bindir = Path(env["FAKE_BINDIR"])
     (bindir / "fake.json").write_text(json.dumps({"mode": "hang", "log": env["FAKE_LOG"]}))
     p = subprocess.Popen([sys.executable, str(SCRIPT), "run", "codex", "--prompt", "x", "--cwd", str(repo),
                           "--timeout", "120"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -233,6 +233,21 @@ def main() -> int:
     # task from a dirty checkout warns that the worker cannot see uncommitted work
     r = ca(env, "run", "codex", "--mode", "task", "--prompt", "x", "--cwd", str(repo))
     check("task from dirty checkout warns about invisible WIP", "could not see" in r.stdout, r.stdout)
+
+    e3 = dict(env, CODING_AGENTS_CLAUDE_BIN="/nonexistent", CODING_AGENTS_CODEX_BIN="/nonexistent",
+              CODING_AGENTS_AGY_BIN="/nonexistent")
+    r = ca(e3, "run", "--prompt", "x", "--cwd", str(repo))
+    check("auto with nothing installed: exit 3 + fall back to own subagent", r.returncode == 3
+          and "your own subagent" in r.stdout, r.stdout + r.stderr)
+    r = ca(e3, "doctor")
+    check("doctor with nothing installed: usable none, exit 3", r.returncode == 3 and "usable: none" in r.stdout,
+          r.stdout)
+    e4 = dict(env, CODING_AGENTS_CODEX_BIN="/nonexistent", CODING_AGENTS_AGY_BIN="/nonexistent")
+    r = ca(e4, "run", "--prompt", "x", "--cwd", str(repo))
+    check("auto falls through to the one installed agent", r.returncode == 0 and "claude review: OK" in r.stdout,
+          r.stdout + r.stderr)
+    r = ca(e4, "review", "--prompt", "x", "--cwd", str(repo))
+    check("panel with one family says single-family", r.returncode == 0 and "single-family" in r.stdout, r.stdout)
 
     print(f"\n{'ALL PASS' if not FAILED else str(len(FAILED)) + ' FAILED'}")
     return 1 if FAILED else 0

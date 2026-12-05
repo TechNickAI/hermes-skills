@@ -305,7 +305,7 @@ differentiator — say so out loud), `unsupported` (never recommend it in Claude
 - **Works without setup:** No
 - **Compatibility:** Agent Skills standard
 - **Claude:** native — Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
-- **Size:** 11,866 B body, loaded when the skill triggers (~2,966 tokens); 84,540 B across 4 file(s) total
+- **Size:** 13,275 B body, loaded when the skill triggers (~3,319 tokens); 88,420 B across 4 file(s) total
 - **Path:** `skills/engineering/coding-agents`
 
 ## diagram-rendering

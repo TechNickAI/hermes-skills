@@ -4,7 +4,7 @@ description: >
   Use when handing coding work, code review, debugging, or a second opinion to Claude
   Code, Codex CLI, or Antigravity CLI. One script runs any of them headless with a
   brief, in your checkout or a fresh worktree, and skips agents that are missing or logged out.
-version: 1.0.0
+version: 1.1.0
 author: Hermes Agent
 license: MIT
 platforms: [macos, linux]
@@ -24,21 +24,49 @@ Antigravity CLI) and get back a report and, for tasks, a diff in an isolated wor
 One script, `scripts/coding_agent.py`, does this the same way for all three. It
 uses Python 3.9+ and the standard library only.
 
+## Start here: what works on this machine
+
+The skill is installed everywhere, but whether it can run depends on which CLIs this host
+has and whether they are logged in. Check first; it costs no model calls:
+
 ```bash
 CA="python3 $SKILL_DIR/scripts/coding_agent.py"
-$CA doctor                     # what is usable on this machine (no model calls)
-$CA doctor --probe             # also send one tiny prompt each (catches bans, quota walls)
-$CA brief --kind review        # print a brief template: implement | review | debug | critique
+$CA doctor
+# claude  ready        2.1.331 (Claude Code)  auth: ...
+# codex   unavailable  not installed
+# agy     unavailable  not signed in (run `agy` once to sign in)
+# usable: claude  (model families: anthropic)
+```
+
+Then pick the path by the `usable:` line:
+
+- **Two or more families usable:** use the CLIs as described below, including
+  cross-family review panels.
+- **One usable:** use it for repository work. For a review, pair its seat with your own
+  subagent on a different model family so the review is not single-family.
+- **None usable:** do the work with your own subagent or model. The brief you would have
+  written (see the context contract below) works unchanged as a delegation goal. Do not
+  try to install or log in to CLIs yourself unless the user asked for that: logins are
+  the owner's accounts.
+
+You can skip the check. `run auto` tries codex, then claude, then agy, uses the first
+usable one, and when none is usable it exits `3` and prints the instruction to fall back
+to your own subagent. `review` drops unusable seats and says so in its summary line.
+
+```bash
+$CA run --mode task --cwd ~/src/app --brief brief.md          # auto: first usable agent
 $CA run codex --mode review --cwd ~/src/app --base main --brief brief.md
-$CA run claude --mode task  --cwd ~/src/app --brief brief.md        # edits in a new worktree
+$CA run claude --mode task  --cwd ~/src/app --brief brief.md  # edits in a new worktree
 $CA review --agents claude,codex,agy --exclude-family anthropic --base main --brief brief.md
-$CA run --resume <run_id> --brief followup.md                       # continue the same session
-$CA runs                       # ledger of recent runs
+$CA run --resume <run_id> --brief followup.md                 # continue the same session
+$CA brief --kind review       # brief template: implement | review | debug | critique
+$CA doctor --probe            # also send one tiny prompt each (catches bans, quota walls)
+$CA runs                      # ledger of recent runs
 ```
 
 Exit codes: `0` ok, `3` unavailable (not installed, logged out, banned, or a metered key
-refused), `4` failed, `5` timeout. A comma list (`run codex,claude ...`) falls through to the
-next agent when one is unavailable.
+refused), `4` failed, `5` timeout. Only `0` means the worker finished. On `3`, fall back.
+On `4` or `5`, read the detail: it is a real failure, not a missing tool.
 
 ## Decide first: coding agent CLI, or a plain subagent?
 
@@ -108,7 +136,8 @@ Templates: `$CA brief --kind implement|review|debug|critique`.
 
 Every CLI runs with full permissions: `claude --dangerously-skip-permissions`,
 `codex exec --dangerously-bypass-approvals-and-sandbox`, `agy --dangerously-skip-permissions`.
-There are no tool allowlists or sandboxes. These are trusted workers on your own machine, and
+There are no tool allowlists or sandboxes. The exact argv, event formats and evidence for
+each CLI are in `references/cli-flags.md`. These are trusted workers on your own machine, and
 restrictions mostly made them fail at legitimate work (running tests, installing a
 dependency, writing a scratch file). The worker gets your full environment, except per-token
 API keys (see billing below).

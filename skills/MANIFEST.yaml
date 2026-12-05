@@ -523,7 +523,7 @@ skills:
   path: skills/engineering/address-pr-comments
 - name: coding-agents
   pack: engineering
-  version: 1.0.0
+  version: 1.1.0
   scope: solo
   summary: One script runs any of them headless with a brief, in your checkout or a fresh worktree, and skips agents that are missing or logged out.
   use_when: handing coding work, code review, debugging, or a second opinion to Claude Code, Codex CLI, or Antigravity CLI.
@@ -536,10 +536,10 @@ skills:
   claude_note: Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
   size:
     files: 4
-    bytes_skill_md: 11866
-    bytes_total: 84540
-    approx_tokens_skill_md: 2966
-    approx_tokens_total: 21135
+    bytes_skill_md: 13275
+    bytes_total: 88420
+    approx_tokens_skill_md: 3319
+    approx_tokens_total: 22105
   tags:
   - coding-agent
   - claude-code
