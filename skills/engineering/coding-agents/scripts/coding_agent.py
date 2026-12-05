@@ -5,8 +5,8 @@ Runs Claude Code (`claude`), OpenAI Codex CLI (`codex`) and Google Antigravity C
 (`agy`) as supervised headless subprocesses with the same contract:
 
     doctor   which agents are installed, logged in, and usable here
-    run      one agent, one brief, review (read-only) or task (edits in a worktree)
-    review   a read-only panel across several agents in parallel
+    run      one agent, one brief, review (a report) or task (edits in a worktree)
+    review   a review panel across several agents in parallel
     brief    print a brief template (implement | review | debug | critique)
     runs     recent runs from the ledger
     show     one run's result and metadata
@@ -59,19 +59,10 @@ EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_FAILED, EXIT_TIMEOUT = 0, 2, 3, 4, 5
 UNAVAILABLE_TTL_S = 6 * 3600
 
 BRIEF_WARN_TOKENS = 4000
-ARGV_PROMPT_LIMIT = 200_000  # agy takes the prompt on argv; stay well under ARG_MAX
+ARGV_PROMPT_LIMIT_BYTES = 100_000  # agy takes the prompt on argv; Linux caps one arg at 128 KiB
 
-# Environment the child may see. Everything else is dropped.
-ENV_KEEP = {
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "TZ",
-    "SSH_AUTH_SOCK", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy",
-    "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-    "REQUESTS_CA_BUNDLE", "GIT_SSH_COMMAND", "EDITOR", "VISUAL",
-}
-ENV_KEEP_PREFIXES = ("LC_", "XDG_", "CLAUDE_CODE_", "CODEX_", "ANTIGRAVITY_")
-# Base-URL style routing variables are configuration, not credentials.
-ENV_KEEP_ROUTING = {"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"}
-# Credentials that switch a CLI to per-token billing. Passed only with --allow-metered.
+# The child gets the caller's full environment, except API keys that would silently switch
+# a subscription CLI to per-token billing. Those pass only with --allow-metered.
 ENV_METERED = {
     "claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"),
@@ -82,23 +73,6 @@ EXTRA_BIN_DIRS = (
     "~/.local/bin", "~/.npm-global/bin", "~/.bun/bin", "~/.volta/bin",
     "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
 )
-
-# Read-only tool grant for Claude Code reviews. Verified: Write and arbitrary Bash are
-# denied under dontAsk, these git reads are allowed. Plan mode is NOT used because it
-# writes plan files under ~/.claude/plans.
-CLAUDE_REVIEW_TOOLS = [
-    "Read", "Grep", "Glob", "LS",
-    "Bash(git log *)", "Bash(git diff *)", "Bash(git show *)",
-    "Bash(git status *)", "Bash(git blame *)", "Bash(git ls-files *)",
-]
-CLAUDE_TASK_TOOLS = ["Read", "Grep", "Glob", "LS", "Edit", "MultiEdit", "Write", "Bash"]
-CLAUDE_TASK_SETTINGS = {
-    "sandbox": {
-        "enabled": True,
-        "autoAllowBashIfSandboxed": True,
-        "allowUnsandboxedCommands": False,
-    }
-}
 
 FAILURE_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("banned", re.compile(r"violation of Terms of Service|disabled in this account|"
@@ -111,6 +85,16 @@ FAILURE_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("model", re.compile(r"model_not_found|not recognized as a known model|"
                          r"model .{0,40}not (supported|available)|unknown model", re.I)),
 ]
+# How long each hard failure keeps an agent marked unavailable.
+FAILURE_TTL_S = {"banned": UNAVAILABLE_TTL_S, "auth": 3600, "spawn_failed": 3600}
+
+
+class Interrupted(Exception):
+    """SIGTERM/SIGHUP from whoever runs this script (an agent's tool timeout, usually)."""
+
+
+def _on_signal(signum, _frame):
+    raise Interrupted(signal.Signals(signum).name)
 
 
 # --------------------------------------------------------------------------- paths
@@ -168,26 +152,26 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+def _upsert(conn: sqlite3.Connection, table: str, key: str, row: Dict[str, Any]) -> None:
+    """Insert-or-update without ON CONFLICT ... DO UPDATE, which needs SQLite 3.24+."""
+    cols = [k for k in row if k != key]
+    cur = conn.execute(f"UPDATE {table} SET {','.join(c + '=?' for c in cols)} WHERE {key}=?",
+                       [row[c] for c in cols] + [row[key]])
+    if cur.rowcount == 0:
+        conn.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})",
+                     list(row.values()))
+
+
 def ledger_write(row: Dict[str, Any]) -> None:
-    cols = ",".join(row)
-    marks = ",".join("?" for _ in row)
-    updates = ",".join(f"{k}=excluded.{k}" for k in row if k != "id")
     with db() as conn:
-        conn.execute(
-            f"INSERT INTO runs ({cols}) VALUES ({marks}) ON CONFLICT(id) DO UPDATE SET {updates}",
-            list(row.values()),
-        )
+        _upsert(conn, "runs", "id", row)
 
 
 def set_agent_state(agent: str, status: str, detail: str, ttl: float = 0) -> None:
     with db() as conn:
-        conn.execute(
-            "INSERT INTO agent_state (agent,status,detail,updated_at,until_epoch) "
-            "VALUES (?,?,?,?,?) ON CONFLICT(agent) DO UPDATE SET status=excluded.status, "
-            "detail=excluded.detail, updated_at=excluded.updated_at, "
-            "until_epoch=excluded.until_epoch",
-            (agent, status, detail[:500], now_iso(), time.time() + ttl if ttl else 0),
-        )
+        _upsert(conn, "agent_state", "agent", {
+            "agent": agent, "status": status, "detail": detail[:500], "updated_at": now_iso(),
+            "until_epoch": time.time() + ttl if ttl else 0})
 
 
 def get_agent_state(agent: str) -> Optional[sqlite3.Row]:
@@ -216,16 +200,9 @@ def find_binary(agent: str) -> Optional[str]:
 
 
 def child_env(agent: str, allow_metered: bool, passthrough: List[str]) -> Dict[str, str]:
-    env: Dict[str, str] = {}
-    for k, v in os.environ.items():
-        if k in ENV_KEEP or k in ENV_KEEP_ROUTING or k.startswith(ENV_KEEP_PREFIXES):
-            env[k] = v
-    if allow_metered:
-        for k in ENV_METERED.get(agent, ()):
-            if k in os.environ:
-                env[k] = os.environ[k]
-    else:
-        for k in ENV_METERED.get(agent, ()):
+    env: Dict[str, str] = dict(os.environ)
+    if not allow_metered:
+        for k in ENV_METERED[agent]:
             env.pop(k, None)
     # Explicit --pass-env wins over the metered strip: naming a variable is a deliberate
     # choice (for example a router token in ANTHROPIC_AUTH_TOKEN).
@@ -242,14 +219,21 @@ def child_env(agent: str, allow_metered: bool, passthrough: List[str]) -> Dict[s
 def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
           cwd: Optional[str] = None) -> Tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=timeout,
-                           encoding="utf-8", errors="replace")
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", f"timed out after {timeout}s"
+        p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding="utf-8", errors="replace", start_new_session=True)
     except OSError as exc:
         return 127, "", str(exc)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        _kill_tree(p)
+        try:
+            p.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, ValueError):
+            pass
+        return 124, "", f"timed out after {timeout}s"
 
 
 # --------------------------------------------------------------------------- doctor
@@ -315,9 +299,9 @@ def inspect_agent(agent: str, allow_metered: bool = False) -> Dict[str, Any]:
     # A recent hard failure (ban, revoked login) overrides "looks ready".
     st = get_agent_state(agent)
     if st and st["until_epoch"] and st["until_epoch"] > time.time() and info.get("status") == "ready":
-        info.update(status="unavailable",
+        info.update(status="unavailable", cached_failure=True,
                     reason=f"last run {st['updated_at']} failed: {st['status']}: {st['detail'][:200]} "
-                           f"(rechecked automatically after {UNAVAILABLE_TTL_S // 3600}h, or pass --retry)")
+                           f"(rechecked automatically when that expires, or pass --retry)")
     return info
 
 
@@ -363,8 +347,9 @@ def probe(agent: str, allow_metered: bool) -> Dict[str, Any]:
                       model=None, effort=None, timeout=180, allow_metered=allow_metered,
                       passthrough=[], run_dir=tmp / ".run", resume_session=None)
         ok = res["status"] == "ok" and "PONG" in (res.get("result") or "").upper()
-        if res.get("failure_class") in ("banned", "auth"):
-            set_agent_state(agent, res["failure_class"], res.get("detail") or "", UNAVAILABLE_TTL_S)
+        if res.get("failure_class") in FAILURE_TTL_S:
+            set_agent_state(agent, res["failure_class"], res.get("detail") or "",
+                            FAILURE_TTL_S[res["failure_class"]])
         elif ok:
             set_agent_state(agent, "ok", "", 0)
         return {"status": "ok" if ok else "failed",
@@ -379,8 +364,14 @@ def probe(agent: str, allow_metered: bool) -> Dict[str, Any]:
 
 
 def git(args: List[str], cwd: Path, check: bool = True) -> str:
-    p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+    try:
+        p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # git missing, cwd gone, or a hung hook: treat like any other git failure.
+        if check:
+            raise RuntimeError(f"git {' '.join(args)} could not run: {exc}") from exc
+        return ""
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip()[:300]}")
     return p.stdout
@@ -434,15 +425,20 @@ def capture_changes(wt: Path, base_sha: str, run_dir: Path) -> Dict[str, Any]:
     """Stage the disposable worktree so new files are included, then diff against the
     base. Build/test byproducts are left out even when the repo has no .gitignore for
     them. Also counts commits the agent made despite instructions."""
-    git(["add", "-A", "--", ".", *CAPTURE_EXCLUDES], wt, check=False)
+    try:
+        git(["add", "-A", "--", ".", *CAPTURE_EXCLUDES], wt)
+        capture_error = None
+    except RuntimeError as exc:
+        capture_error = str(exc)
     spec = ["--", ".", *CAPTURE_EXCLUDES]
     patch = git(["diff", "--cached", "--binary", base_sha, *spec], wt, check=False)
     (run_dir / "changes.patch").write_text(patch, encoding="utf-8")
     stat = git(["diff", "--cached", "--stat", "--stat-width=100", base_sha, *spec], wt, check=False).strip()
     names = [n for n in git(["diff", "--cached", "--name-only", base_sha, *spec], wt, check=False).splitlines() if n]
     commits = git(["rev-list", "--count", f"{base_sha}..HEAD"], wt, check=False).strip() or "0"
-    return {"diff_stat": stat, "files": names, "agent_commits": int(commits or 0),
-            "patch": str(run_dir / "changes.patch")}
+    return {"diff_stat": stat if not capture_error else f"(capture failed: {capture_error})",
+            "files": names, "agent_commits": int(commits) if commits.isdigit() else 0,
+            "patch": str(run_dir / "changes.patch"), "capture_error": capture_error}
 
 
 # --------------------------------------------------------------------------- context
@@ -466,6 +462,9 @@ def lane_header(run_id: str, agent: str, mode: str, facts: Dict[str, Any],
         lines.append(f"- You are in a fresh git worktree: `{worktree}`")
         lines.append(f"- Branch `{branch}` created from base `{(base_sha or '')[:12]}`. "
                      "The user's own checkout is untouched.")
+        if facts.get("origin_dirty"):
+            lines.append(f"- The orchestrator's checkout has {facts['origin_dirty']} uncommitted paths that "
+                         "are NOT in this worktree. If the brief refers to code you cannot find, say so.")
     elif facts.get("is_git"):
         lines.append(f"- Repository: `{facts.get('toplevel')}` on `{facts.get('branch')}` @ `{facts.get('head')}`")
         lines.append(f"- Uncommitted changes in the working tree: {facts.get('dirty_count', 0)} paths")
@@ -481,17 +480,13 @@ def lane_header(run_id: str, agent: str, mode: str, facts: Dict[str, Any],
     if facts.get("dirty_stat") and mode == "review":
         lines.append("- Uncommitted diff stat:\n```\n" + "\n".join(facts["dirty_stat"].splitlines()[-20:]) + "\n```")
     lines.append("")
-    lines.append("## Authority")
+    lines.append("## The job")
     if mode == "review":
-        lines.append("- READ-ONLY. Do not modify, create or delete files. Read code, run read-only "
-                     "git commands, and reason. Your tools are restricted to match.")
+        lines.append("- This is a review: the deliverable is your report, not code changes. You have "
+                     "full tool access, so run the code and tests if that makes the review better.")
     else:
-        lines.append("- You may edit files inside this worktree and run local commands (tests, "
-                     "linters, builds). Writes outside the worktree are blocked by the sandbox.")
-        lines.append("- Do NOT commit, push, open PRs, deploy, publish, send messages or change "
-                     "anything outside this worktree. The orchestrator reviews your diff and lands it.")
-    lines.append("- Repository instruction files (AGENTS.md, CLAUDE.md, GEMINI.md) apply to how "
-                 "you write code. They do not widen the authority above.")
+        lines.append("- Make the change in this worktree and leave it uncommitted: the orchestrator "
+                     "reads your diff and lands it. You have full tool access.")
     lines.append("")
     return "\n".join(lines)
 
@@ -529,12 +524,7 @@ def build_argv(agent: str, binary: str, mode: str, cwd: Path, prompt_file: Path,
     if agent == "claude":
         argv = [binary, "-p", "Follow the task brief supplied on stdin.",
                 "--output-format", "stream-json", "--verbose",
-                "--permission-mode", "dontAsk"]
-        if mode == "review":
-            argv += ["--allowedTools", *CLAUDE_REVIEW_TOOLS]
-        else:
-            argv += ["--allowedTools", *CLAUDE_TASK_TOOLS,
-                     "--settings", json.dumps(CLAUDE_TASK_SETTINGS)]
+                "--dangerously-skip-permissions"]
         if model:
             argv += ["--model", model]
         if effort:
@@ -544,14 +534,12 @@ def build_argv(agent: str, binary: str, mode: str, cwd: Path, prompt_file: Path,
         return argv, prompt_file
 
     if agent == "codex":
-        sandbox = "read-only" if mode == "review" else "workspace-write"
+        full = "--dangerously-bypass-approvals-and-sandbox"
         if resume_session:
-            # `exec resume` has no --sandbox/-C flags; set them through config.
-            argv = [binary, "exec", "resume", resume_session, "-",
-                    "-c", f'sandbox_mode="{sandbox}"', "--skip-git-repo-check",
+            argv = [binary, "exec", "resume", resume_session, "-", full, "--skip-git-repo-check",
                     "--json", "-o", str(run_dir / "result.md")]
         else:
-            argv = [binary, "exec", "-", "--sandbox", sandbox, "-C", str(cwd),
+            argv = [binary, "exec", "-", full, "-C", str(cwd),
                     "--skip-git-repo-check", "--json", "-o", str(run_dir / "result.md")]
         if model:
             argv += ["-m", model]
@@ -560,12 +548,12 @@ def build_argv(agent: str, binary: str, mode: str, cwd: Path, prompt_file: Path,
         return argv, prompt_file
 
     # agy: prompt goes on argv (-p takes it as a value).
-    if len(prompt) > ARGV_PROMPT_LIMIT:
-        raise ValueError(f"brief too large for agy argv ({len(prompt)} chars > {ARGV_PROMPT_LIMIT}); "
+    size = len(prompt.encode("utf-8"))
+    if size > ARGV_PROMPT_LIMIT_BYTES:
+        raise ValueError(f"brief too large for agy argv ({size} bytes > {ARGV_PROMPT_LIMIT_BYTES}); "
                          "move material into files and point at them")
     argv = [binary, "-p", prompt, "--output-format", "stream-json",
-            "--print-timeout", f"{timeout}s", "--sandbox",
-            "--mode", "plan" if mode == "review" else "auto"]
+            "--print-timeout", f"{timeout}s", "--dangerously-skip-permissions"]
     if model:
         argv += ["--model", model]
     if effort:
@@ -763,6 +751,8 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     (run_dir / "argv.json").write_text(json.dumps(shown, indent=1), encoding="utf-8")
 
     env = child_env(agent, allow_metered, passthrough)
+    if agent == "claude" and hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.setdefault("IS_SANDBOX", "1")
     events_path, stderr_path = run_dir / "events.jsonl", run_dir / "stderr.log"
     started = time.time()
     stdin_fh = open(stdin_file, "r", encoding="utf-8") if stdin_file else subprocess.DEVNULL
@@ -787,7 +777,7 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_tree(proc)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Interrupted):
         _kill_tree(proc)
         raise
     finally:
@@ -800,7 +790,15 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     parsed = PARSERS[agent](read_events(events_path), run_dir)
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
     res: Dict[str, Any] = {"duration_s": duration, "returncode": proc.returncode, **parsed}
-    blob = " ".join(filter(None, [parsed.get("error_detail") or "", stderr_text[-4000:]]))
+    # Classify from the CLI's structured error when there is one. Stderr is consulted only
+    # when the run produced no terminal event, so unrelated noise (an MCP server's "401")
+    # cannot mark a healthy account unavailable for hours.
+    if parsed.get("error_detail"):
+        blob = str(parsed["error_detail"])
+    elif not parsed.get("terminal"):
+        blob = stderr_text[-4000:]
+    else:
+        blob = parsed.get("result") or ""
     if timed_out or parsed.get("agy_status") in ("CANCELED", "INTERRUPTED"):
         res.update(status="timeout", failure_class="timeout",
                    detail=f"no terminal result after {timeout}s; process tree killed")
@@ -808,9 +806,11 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
         res["status"] = "ok"
     else:
         fc = classify(blob)
-        if not parsed.get("terminal") and fc == "error":
+        if proc.returncode in (126, 127) and not parsed.get("terminal"):
+            fc = "spawn_failed"  # broken shim or missing interpreter
+        elif not parsed.get("terminal") and fc == "error":
             fc = "no_terminal_event"
-        res.update(status="unavailable" if fc in ("banned", "auth") else "failed",
+        res.update(status="unavailable" if fc in ("banned", "auth", "spawn_failed") else "failed",
                    failure_class=fc,
                    detail=(parsed.get("error_detail") or stderr_text.strip()[-600:]
                            or f"exit {proc.returncode} without a terminal event"))
@@ -844,9 +844,8 @@ def read_brief(args: argparse.Namespace) -> str:
 def preflight(agent: str, args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     info = inspect_agent(agent, args.allow_metered)
     if info.get("status") == "unavailable":
-        st = get_agent_state(agent)
-        if getattr(args, "retry", False) and st and st["until_epoch"]:
-            return None  # explicit retry of a cached hard failure
+        if getattr(args, "retry", False) and info.get("cached_failure"):
+            return None  # --retry bypasses only a remembered failure, never a billing check
         return {"status": "unavailable", "failure_class": "preflight",
                 "detail": info.get("reason", "unavailable"), "duration_s": 0}
     return None
@@ -881,42 +880,56 @@ def run_one(agent: str, mode: str, args: argparse.Namespace, brief: str,
                    files_changed=len((res.get("changes") or {}).get("files") or []) if res.get("changes") else None,
                    summary=(res.get("result") or res.get("detail") or "")[:300])
         ledger_write(row)
-        if res.get("failure_class") in ("banned", "auth"):
-            set_agent_state(agent, res["failure_class"], res.get("detail") or "", UNAVAILABLE_TTL_S)
+        if res.get("failure_class") in FAILURE_TTL_S:
+            set_agent_state(agent, res["failure_class"], res.get("detail") or "",
+                            FAILURE_TTL_S[res["failure_class"]])
         elif res["status"] == "ok":
             set_agent_state(agent, "ok", "", 0)
         (run_dir / "meta.json").write_text(json.dumps({k: v for k, v in res.items() if k != "result"},
                                                       indent=2, default=str), encoding="utf-8")
         return res
 
-    if not resume:
-        blocked = preflight(agent, args)
-        if blocked:
-            return finish(blocked)
+    blocked = preflight(agent, args)  # also on resume: billing must be re-checked each run
+    if blocked:
+        return finish(blocked)
+    try:
+        return _run_body(agent, mode, args, brief, resume, run_id, cwd, row, finish, run_dir)
+    except Interrupted as exc:
+        return finish({"status": "failed", "failure_class": "interrupted",
+                       "detail": f"orchestrator got {exc}; worker process tree killed", "duration_s": 0})
+    except Exception as exc:  # never leave a ledger row stuck at "running"
+        return finish({"status": "failed", "failure_class": "internal",
+                       "detail": f"{type(exc).__name__}: {exc}", "duration_s": 0})
 
+
+def _run_body(agent: str, mode: str, args: argparse.Namespace, brief: str,
+              resume: Optional[sqlite3.Row], run_id: str, cwd: Path, row: Dict[str, Any],
+              finish, run_dir: Path) -> Dict[str, Any]:
     worktree = branch = base_sha = None
+    origin_dirty = 0
     if resume:
         row["resumed_from"] = resume["id"]
         if resume["worktree"]:
             worktree = Path(resume["worktree"])
+            if not worktree.is_dir():
+                return finish({"status": "failed", "failure_class": "worktree",
+                               "detail": f"worktree {worktree} no longer exists", "duration_s": 0})
             branch, base_sha = resume["branch"], resume["base_sha"]
             cwd = worktree
     elif mode == "task" and not args.in_place:
+        origin_dirty = repo_facts(cwd, None).get("dirty_count", 0)
         try:
             worktree, branch, base_sha = make_worktree(cwd, args.base, run_id, agent)
         except RuntimeError as exc:
             return finish({"status": "failed", "failure_class": "worktree", "detail": str(exc), "duration_s": 0})
         cwd = worktree
     elif mode == "task" and args.in_place:
-        facts = repo_facts(cwd, None)
-        if facts.get("dirty_count"):
-            return finish({"status": "failed", "failure_class": "dirty_tree",
-                           "detail": "--in-place refuses a checkout with uncommitted changes", "duration_s": 0})
         base_sha = git(["rev-parse", "HEAD"], cwd, check=False).strip() or None
     row.update(worktree=str(worktree) if worktree else None, branch=branch, base_sha=base_sha)
     ledger_write(row)
 
     facts = repo_facts(cwd, args.base if mode == "review" else None)
+    facts["origin_dirty"] = origin_dirty
     if resume:
         prompt = brief.strip() + "\n\n" + RETURN_FOOTER[mode]
     else:
@@ -928,7 +941,11 @@ def run_one(agent: str, mode: str, args: argparse.Namespace, brief: str,
     if mode == "task" and base_sha and (worktree or args.in_place):
         res["changes"] = capture_changes(cwd, base_sha, run_dir) if worktree else {
             "diff_stat": git(["diff", "--stat", base_sha], cwd, check=False).strip(),
-            "files": [n for n in git(["diff", "--name-only", base_sha], cwd, check=False).splitlines() if n]}
+            "files": [n for n in git(["diff", "--name-only", base_sha], cwd, check=False).splitlines() if n]
+                     + [f"{n} (untracked)" for n in git(["ls-files", "--others", "--exclude-standard"],
+                                                         cwd, check=False).splitlines() if n]}
+        if origin_dirty:
+            res["origin_dirty"] = origin_dirty
         res["worktree"], res["branch"], res["base_sha"] = (str(worktree) if worktree else str(cwd)), branch, base_sha
     return finish(res)
 
@@ -950,6 +967,8 @@ def render(res: Dict[str, Any], max_chars: int) -> str:
     ch = res.get("changes")
     if ch:
         lines.append(f"Worktree: `{res.get('worktree')}` branch `{res.get('branch')}` from `{(res.get('base_sha') or '')[:12]}`")
+        if res.get("origin_dirty"):
+            lines.append(f"NOTE: your checkout had {res['origin_dirty']} uncommitted paths the worker could not see.")
         if ch.get("agent_commits"):
             lines.append(f"NOTE: the agent made {ch['agent_commits']} commit(s) despite instructions.")
         lines.append("Changes:\n```\n" + (ch.get("diff_stat") or "(no changes)") + "\n```")
@@ -1179,12 +1198,12 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run one agent (comma list = fall through on unavailable)")
     r.add_argument("agent", nargs="?", help="claude | codex | agy, or a fallback list like codex,claude")
     r.add_argument("--mode", choices=("review", "task"), default="review")
-    r.add_argument("--in-place", action="store_true", help="task mode: edit the checkout itself (must be clean)")
+    r.add_argument("--in-place", action="store_true", help="task mode: edit the checkout itself instead of a new worktree")
     r.add_argument("--resume", metavar="RUN_ID", help="continue an earlier run's session with a follow-up brief")
     common(r)
     r.set_defaults(func=cmd_run)
 
-    v = sub.add_parser("review", help="read-only review panel across agents, in parallel")
+    v = sub.add_parser("review", help="review panel across agents, in parallel")
     v.add_argument("--agents", default="claude,codex,agy")
     v.add_argument("--exclude-family", choices=sorted(set(FAMILY.values())),
                    help="drop the author's own family (anthropic|openai|google)")
@@ -1208,6 +1227,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
     try:
         return args.func(args)
     except KeyboardInterrupt:

@@ -3,7 +3,7 @@ name: coding-agents
 description: >
   Use when handing coding work, code review, debugging, or a second opinion to Claude
   Code, Codex CLI, or Antigravity CLI. One script runs any of them headless with a
-  brief, read-only or in a worktree, and skips agents that are missing or logged out.
+  brief, in your checkout or a fresh worktree, and skips agents that are missing or logged out.
 version: 1.0.0
 author: Hermes Agent
 license: MIT
@@ -48,7 +48,7 @@ The CLI is the right tool when **the work needs the repository**:
 - running tests, reproducing a bug, editing and checking the edit
 - reviewing an actual diff where reading surrounding code matters
 - you specifically want **another model family's harness** to judge the work (independent
-  review), or a harness feature you lack (Codex's built-in reviewer, Claude Code's sandbox)
+  review), or a harness feature you lack (Codex's built-in reviewer, Claude Code's subagents)
 
 Use your normal subagent or a plain model call when **everything needed fits in the
 brief**: critiquing a plan you can paste, summarizing a known diff, brainstorming,
@@ -72,7 +72,7 @@ instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, which each CLI loads i
 and whatever you put in the prompt. It does **not** see your conversation, memory, skills,
 prior tool results, or the user's preferences. The script adds a header of facts it
 measured itself: run id, worktree, branch, base SHA, dirty state, commit list, diff stat,
-authority limits. It also adds a footer telling the worker how to report back. You write
+what the job is. It also adds a footer telling the worker how to report back. You write
 the middle part, the brief.
 
 **Put in the brief what the worker cannot discover from the repo:**
@@ -104,34 +104,30 @@ blind, then send a follow-up with `--resume` asking it to reconcile against them
 
 Templates: `$CA brief --kind implement|review|debug|critique`.
 
-## Modes and what each agent is allowed to do
+## Modes
 
-Every flag below was checked against the installed CLI and with a live run; details are
-in `references/cli-flags.md`.
+Every CLI runs with full permissions: `claude --dangerously-skip-permissions`,
+`codex exec --dangerously-bypass-approvals-and-sandbox`, `agy --dangerously-skip-permissions`.
+There are no tool allowlists or sandboxes. These are trusted workers on your own machine, and
+restrictions mostly made them fail at legitimate work (running tests, installing a
+dependency, writing a scratch file). The worker gets your full environment, except per-token
+API keys (see billing below).
 
-- **review** (read-only, works in your checkout):
-  - Claude Code: `dontAsk` permission mode with only Read/Grep/Glob and read-only `git`
-    commands allowed. Writes and arbitrary shell commands are denied. Plan mode is not
-    used because it writes plan files into `~/.claude/plans`.
-  - Codex: `--sandbox read-only`.
-  - Antigravity: `--mode plan --sandbox`.
-- **task** (edits): the script makes a fresh `git worktree` on a new branch
-  `coding-agent/<agent>-<run_id>` from `--base` (default `HEAD`), so the user's checkout is
-  never touched and parallel runs cannot collide. The worker is told not to commit or
-  push. The script stages everything in that worktree and saves `changes.patch`, including
-  new files, and flags any commits the worker made anyway.
-  - Claude Code: `acceptEdits`-equivalent tool grant plus Claude Code's OS sandbox
-    (`allowUnsandboxedCommands: false`): writes outside the worktree fail.
-  - Codex: `--sandbox workspace-write`: writes outside the worktree fail.
-  - Antigravity: `--mode auto --sandbox`.
-  - `--in-place` edits the checkout directly. It refuses a dirty tree.
+- **review**: the deliverable is a report. The worker works in your checkout and may run
+  code and tests to back up its findings.
+- **task**: the script creates a fresh `git worktree` on a new branch
+  `coding-agent/<agent>-<run_id>` from `--base` (default `HEAD`). It is not there for
+  security. It keeps parallel workers from colliding and keeps your checkout clean, so the
+  diff is exactly what the worker did. The script stages everything and saves
+  `changes.patch`, including new files, and flags any commits the worker made.
+  `--in-place` edits the checkout directly instead.
 
 **After a task, you own verification.** Read the diff, check that only intended paths
 changed, rerun the acceptance tests yourself from the worktree, then land it through your
 normal branch and PR flow. The worker's "tests pass" is a claim, not evidence. Clean up
 with `git worktree remove <path>` when done.
 
-## Graceful failure and billing safety
+## Graceful failure and billing
 
 - `doctor` reports each agent as `ready`, `unavailable` (with the reason and the fix) or
   `unknown`. `run` and `review` run the same preflight, so a host without Codex just
@@ -139,12 +135,11 @@ with `git worktree remove <path>` when done.
 - A run that fails with a ban or auth error marks that agent unavailable for 6 hours in
   the ledger, so a suspended account is not hammered by every later call. `--retry`
   overrides that.
-- **Subscription logins only by default.** The child process gets an allowlisted
-  environment. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and similar are
-  removed, and Codex must be logged in with ChatGPT rather than an API key. An inherited
-  key can silently switch a subscription CLI to per-token billing. `--allow-metered`
-  opts in. The allowlist also keeps the parent agent's own secrets (bot tokens, service
-  keys) away from a worker that reads untrusted repository text.
+- **Subscription logins only by default.** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `GEMINI_API_KEY` and similar are removed from that agent's environment, and Codex must be
+  logged in with ChatGPT rather than an API key. An inherited key silently switches a
+  subscription CLI to per-token billing. `--allow-metered` opts in. This is a billing
+  guard, not a permission rule.
 - Agent CLIs keep their logins in the account's real home (`~/.claude`, `~/.codex`,
   `~/.gemini`). The script runs children with the real home from the password database, so
   it works when the calling agent runs with a per-profile `$HOME`.
@@ -155,7 +150,7 @@ with `git worktree remove <path>` when done.
 
 `run` prints the worker's report, then: status, duration, model, session id, the
 equivalent list-price cost when the CLI reports one (subscription runs do not bill it),
-permission denials, and for tasks the worktree, branch, diff stat and patch path.
+and for tasks the worktree, branch, diff stat and patch path.
 Everything for a run is kept in `<state>/runs/<run_id>/`: `brief.md`, `prompt.md` (exactly
 what was sent), `events.jsonl` (the CLI's native event stream), `stderr.log`,
 `result.md`, `changes.patch`, `meta.json`. The ledger is SQLite at `<state>/runs.db`.
@@ -197,8 +192,8 @@ agents, start a new run with a brief describing the current state and the diff.
   review. Use `--exclude-family`.
 - **Believing "tests pass".** Rerun them. Workers sometimes run a narrower command than
   the one asked, or report a result from before their last edit.
-- **Running a task in the user's checkout.** Keep the default worktree. `--in-place`
-  exists for throwaway repos.
+- **Running two tasks in one checkout.** Keep the default worktree for parallel work;
+  `--in-place` is for a single worker.
 - **Large briefs to Antigravity.** `agy` takes the prompt on the command line. Keep
   briefs small and point at files; the script refuses briefs over about 200 KB.
 - **Assuming a login is fine because the binary exists.** `doctor` checks login state;
@@ -206,3 +201,7 @@ agents, start a new run with a brief describing the current state and the diff.
   still pass a quota or status check, and only a real prompt shows the ban.
 - **A CLI wants to ask you something mid-run.** It cannot: runs are headless. The header
   tells the worker to stop and say what it needs. Answer with `--resume`.
+- **Long runs and your own tool timeout.** Reviews and tasks take minutes. Run the script
+  in the background (or give your shell tool a long timeout) and read the result when it
+  finishes. If the script is killed, it kills the worker too and records the run as
+  `interrupted`.

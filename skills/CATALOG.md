@@ -299,13 +299,13 @@ differentiator — say so out loud), `unsupported` (never recommend it in Claude
 
 - **Pack:** engineering
 - **Scope:** solo
-- **What it does:** One script runs any of them headless with a brief, read-only or in a worktree, and skips agents that are missing or logged out.
+- **What it does:** One script runs any of them headless with a brief, in your checkout or a fresh worktree, and skips agents that are missing or logged out.
 - **Use when:** handing coding work, code review, debugging, or a second opinion to Claude Code, Codex CLI, or Antigravity CLI.
 - **Prerequisites:** At least one of the claude, codex or agy CLIs, installed and signed in, git
 - **Works without setup:** No
 - **Compatibility:** Agent Skills standard
 - **Claude:** native — Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
-- **Size:** 11,915 B body, loaded when the skill triggers (~2,979 tokens); 0 B across 0 file(s) total
+- **Size:** 11,866 B body, loaded when the skill triggers (~2,966 tokens); 84,540 B across 4 file(s) total
 - **Path:** `skills/engineering/coding-agents`
 
 ## diagram-rendering

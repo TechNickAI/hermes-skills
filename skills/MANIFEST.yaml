@@ -525,7 +525,7 @@ skills:
   pack: engineering
   version: 1.0.0
   scope: solo
-  summary: One script runs any of them headless with a brief, read-only or in a worktree, and skips agents that are missing or logged out.
+  summary: One script runs any of them headless with a brief, in your checkout or a fresh worktree, and skips agents that are missing or logged out.
   use_when: handing coding work, code review, debugging, or a second opinion to Claude Code, Codex CLI, or Antigravity CLI.
   requires:
   - At least one of the claude, codex or agy CLIs, installed and signed in
@@ -535,11 +535,11 @@ skills:
   claude_compat: native
   claude_note: Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
   size:
-    files: 0
-    bytes_skill_md: 11915
-    bytes_total: 0
-    approx_tokens_skill_md: 2979
-    approx_tokens_total: 0
+    files: 4
+    bytes_skill_md: 11866
+    bytes_total: 84540
+    approx_tokens_skill_md: 2966
+    approx_tokens_total: 21135
   tags:
   - coding-agent
   - claude-code

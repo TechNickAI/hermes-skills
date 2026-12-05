@@ -30,13 +30,17 @@ args = sys.argv[1:]
 # arbitrary variables, so FAKE_* env vars never reach us.
 _cfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "fake.json")))
 log = _cfg["log"]
+STDIN = "" if sys.stdin.isatty() else sys.stdin.read()
 if log:
     with open(log, "a") as fh:
         fh.write(json.dumps({"name": name, "argv": args,
                              "has_openai": "OPENAI_API_KEY" in os.environ,
                              "has_anthropic": "ANTHROPIC_API_KEY" in os.environ,
                              "has_secret": "PARENT_SECRET" in os.environ,
-                             "stdin": "" if sys.stdin.isatty() else sys.stdin.read()}) + "\n")
+                             "has_codex_key": "CODEX_API_KEY" in os.environ,
+                             "has_claude_oauth": "CLAUDE_CODE_OAUTH_TOKEN" in os.environ,
+                             "has_ssh_sock": "SSH_AUTH_SOCK" in os.environ,
+                             "stdin": STDIN}) + "\n")
 mode = _cfg.get("mode", "ok")
 if args[:1] == ["--version"]:
     print(f"{name} 9.9.9"); sys.exit(0)
@@ -52,7 +56,7 @@ if name == "claude":
     if mode == "quota":
         print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "You've hit your usage limit"})); sys.exit(1)
     print(json.dumps({"type": "system", "subtype": "init", "session_id": "S1", "model": "m"}))
-    if "--settings" in args:  # task mode: write a file and a byproduct
+    if "task mode)" in STDIN:  # task mode: write a file and a byproduct
         open("new_file.py", "w").write("x = 1\n")
         os.makedirs("__pycache__", exist_ok=True)
         open("__pycache__/junk.pyc", "wb").write(b"\0")
@@ -98,7 +102,8 @@ def setup() -> tuple[Path, dict]:
     env = dict(os.environ)
     env.update(CODING_AGENTS_HOME=str(root / "state"), CODING_AGENTS_USER_HOME=str(root),
                FAKE_LOG=str(root / "calls.jsonl"), OPENAI_API_KEY="sk-test", ANTHROPIC_API_KEY="sk-ant",
-               PARENT_SECRET="do-not-leak")
+               PARENT_SECRET="do-not-leak", CODEX_API_KEY="sk-codex", CLAUDE_CODE_OAUTH_TOKEN="oat",
+               SSH_AUTH_SOCK="/tmp/agent.sock")
     for n in ("claude", "codex", "agy"):
         env[f"CODING_AGENTS_{n.upper()}_BIN"] = str(bindir / n)
     env.pop("HERMES_HOME", None)
@@ -145,11 +150,11 @@ def main() -> int:
     r = ca(env, "run", "claude", "--mode", "review", "--prompt", "check it", "--cwd", str(repo))
     c = [x for x in calls(root) if x["name"] == "claude" and "-p" in x["argv"]][-1]
     check("claude review: ok + prose result", r.returncode == 0 and "PONG report" in r.stdout, r.stdout + r.stderr)
-    check("claude review: dontAsk + read-only tools", "dontAsk" in c["argv"] and "Write" not in c["argv"]
-          and "Bash(git diff *)" in c["argv"], str(c["argv"]))
-    check("claude review: brief on stdin with lane header", "READ-ONLY" in c["stdin"] and "check it" in c["stdin"], c["stdin"][:300])
-    check("env: metered keys and parent secrets stripped",
-          not c["has_openai"] and not c["has_anthropic"] and not c["has_secret"], str(c))
+    check("claude: full permissions, no allow/deny lists", "--dangerously-skip-permissions" in c["argv"]
+          and "--allowedTools" not in c["argv"] and "--disallowedTools" not in c["argv"], str(c["argv"]))
+    check("claude review: brief on stdin with lane header", "This is a review" in c["stdin"] and "check it" in c["stdin"], c["stdin"][:300])
+    check("env: full parent env passes (ssh agent, other vars), only claude's metered keys stripped",
+          not c["has_anthropic"] and c["has_secret"] and c["has_ssh_sock"] and c["has_claude_oauth"], str(c))
 
     r = ca(env, "run", "claude", "--mode", "task", "--prompt", "make a file", "--cwd", str(repo))
     check("claude task: ok", r.returncode == 0, r.stdout + r.stderr)
@@ -158,12 +163,13 @@ def main() -> int:
     status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout
     check("task: user checkout untouched", status.strip() == "", status)
     c = [x for x in calls(root) if x["name"] == "claude" and "-p" in x["argv"]][-1]
-    check("claude task: sandbox settings passed", "--settings" in c["argv"] and "sandbox" in
-          c["argv"][c["argv"].index("--settings") + 1], str(c["argv"]))
+    check("claude task: no sandbox settings", "--settings" not in c["argv"], str(c["argv"]))
 
     r = ca(env, "run", "codex", "--mode", "review", "--prompt", "x", "--cwd", str(repo))
     c = [x for x in calls(root) if x["name"] == "codex" and "exec" in x["argv"]][-1]
-    check("codex review: ok, read-only sandbox, stdin prompt", r.returncode == 0 and "read-only" in c["argv"]
+    check("codex: ok, full access (no sandbox), stdin prompt", r.returncode == 0
+          and "--dangerously-bypass-approvals-and-sandbox" in c["argv"] and "--sandbox" not in c["argv"]
+          and not c["has_openai"] and not c["has_codex_key"]
           and c["argv"][1] == "-" and "PONG codex" in r.stdout, r.stdout + str(c["argv"]))
 
     r = ca(env, "run", "codex", "--prompt", "x", "--cwd", str(repo), mode="model")
@@ -180,8 +186,21 @@ def main() -> int:
     check("fallthrough agy -> codex", r.returncode == 0 and "codex review: OK" in r.stdout, r.stdout + r.stderr)
     r = ca(env, "run", "agy", "--retry", "--prompt", "x", "--cwd", str(repo))
     a = [x for x in calls(root) if x["name"] == "agy" and "-p" in x["argv"]][-1]
-    check("agy --retry runs; plan mode + sandbox in review", r.returncode == 0 and "plan" in a["argv"]
-          and "--sandbox" in a["argv"], r.stdout + str(a["argv"]))
+    check("agy --retry runs with full permissions", r.returncode == 0
+          and "--dangerously-skip-permissions" in a["argv"] and "--sandbox" not in a["argv"], r.stdout + str(a["argv"]))
+
+    r = ca(env, "run", "codex", "--retry", "--prompt", "x", "--cwd", str(repo), mode="apikey")
+    check("--retry does not bypass an API-key (metered) refusal", r.returncode == 3 and "API key" in r.stdout,
+          r.stdout + r.stderr)
+
+    r = ca(env, "run", "codex", "--prompt", "x", "--cwd", str(repo), "--json")
+    rid = json.loads(r.stdout)["run_id"]
+    r = ca(env, "run", "--resume", rid, "--prompt", "more", mode="apikey")
+    check("resume re-runs the billing preflight", r.returncode == 3 and "API key" in r.stdout, r.stdout + r.stderr)
+    r = ca(env, "run", "--resume", rid, "--prompt", "more")
+    c3 = [x for x in calls(root) if x["name"] == "codex" and "resume" in x["argv"]][-1]
+    check("resume uses exec resume with the thread id, full access", r.returncode == 0 and "T1" in c3["argv"]
+          and "--dangerously-bypass-approvals-and-sandbox" in c3["argv"], str(c3["argv"]))
 
     r = ca(env, "review", "--agents", "claude,codex,agy", "--exclude-family", "anthropic",
            "--prompt", "review", "--cwd", str(repo))
@@ -191,12 +210,29 @@ def main() -> int:
     r = ca(env, "run", "codex", "--prompt", "x", "--cwd", str(repo), "--timeout", "3", mode="hang")
     check("hang -> exit 5 timeout", r.returncode == 5, r.stdout + r.stderr)
 
+    import signal as _sig, time as _t
+    bindir = Path(env["CODING_AGENTS_CLAUDE_BIN"]).parent
+    (bindir / "fake.json").write_text(json.dumps({"mode": "hang", "log": env["FAKE_LOG"]}))
+    p = subprocess.Popen([sys.executable, str(SCRIPT), "run", "codex", "--prompt", "x", "--cwd", str(repo),
+                          "--timeout", "120"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    _t.sleep(4)
+    p.send_signal(_sig.SIGTERM)
+    out, err = p.communicate(timeout=60)
+    _t.sleep(1)
+    left = subprocess.run(["pgrep", "-f", str(bindir / "codex")], capture_output=True, text=True).stdout.strip()
+    check("SIGTERM to the script kills the worker and records it", p.returncode == 4 and "interrupted" in out
+          and not left, f"rc={p.returncode} out={out[-300:]} err={err[-300:]} left={left}")
+    r = ca(env, "runs", "--json")
+    check("no ledger row left at running", all(x["status"] != "running" for x in json.loads(r.stdout)), r.stdout[:400])
+
     (repo / "dirty.txt").write_text("x")
-    r = ca(env, "run", "codex", "--mode", "task", "--in-place", "--prompt", "x", "--cwd", str(repo))
-    check("--in-place refuses dirty tree", r.returncode == 4 and "dirty" in r.stdout, r.stdout)
 
     r = ca(env, "runs", "--json")
     check("ledger records runs", r.returncode == 0 and len(json.loads(r.stdout)) >= 10, r.stdout[:300])
+
+    # task from a dirty checkout warns that the worker cannot see uncommitted work
+    r = ca(env, "run", "codex", "--mode", "task", "--prompt", "x", "--cwd", str(repo))
+    check("task from dirty checkout warns about invisible WIP", "could not see" in r.stdout, r.stdout)
 
     print(f"\n{'ALL PASS' if not FAILED else str(len(FAILED)) + ' FAILED'}")
     return 1 if FAILED else 0
