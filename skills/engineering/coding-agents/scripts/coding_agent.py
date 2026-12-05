@@ -97,11 +97,29 @@ class Interrupted(Exception):
     """SIGTERM/SIGHUP from whoever runs this script (an agent's tool timeout, usually)."""
 
 
+# >0 while the main thread is between Popen and _register. A signal there must not raise,
+# or the just-spawned child escapes _LIVE; _register sees _STOP and kills it instead.
+_SPAWNING = [0]
+
+
+class _spawning:
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            _SPAWNING[0] += 1
+
+    def __exit__(self, *exc):
+        if threading.current_thread() is threading.main_thread():
+            _SPAWNING[0] -= 1
+        return False
+
+
 def _on_signal(signum, _frame):
     # Runs in the main thread. Mark the stop, kill every live worker (panel seats run in
     # other threads and cannot receive this exception), then unwind the main thread.
     _STOP.set()
     _kill_all_live()
+    if _SPAWNING[0]:
+        return  # _register raises Interrupted right after it has the child in hand
     raise Interrupted(signal.Signals(signum).name)
 
 
@@ -229,13 +247,14 @@ def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
     if _STOP.is_set():
         raise Interrupted("stopped")
     try:
-        p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             encoding="utf-8", errors="replace", start_new_session=True)
+        with _spawning():
+            p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace", start_new_session=True)
+            _register(p)
     except OSError as exc:
         return 127, "", str(exc)
     try:
-        _register(p)
         out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
     except (KeyboardInterrupt, Interrupted):
@@ -818,21 +837,21 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     started = time.time()
     stdin_fh = open(stdin_file, "r", encoding="utf-8") if stdin_file else subprocess.DEVNULL
     try:
-        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin_fh,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace", start_new_session=True)
+        with _spawning():
+            proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin_fh,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace", start_new_session=True)
+            _register(proc)
+    except Interrupted:
+        if stdin_file:
+            stdin_fh.close()
+        raise
     except OSError as exc:
         if stdin_file:
             stdin_fh.close()
         if isinstance(exc, (FileNotFoundError, PermissionError)) and not Path(argv[0]).exists():
             return {"status": "unavailable", "failure_class": "not_installed", "detail": str(exc), "duration_s": 0}
         return {"status": "failed", "failure_class": "spawn_error", "detail": str(exc), "duration_s": 0}
-    try:
-        _register(proc)
-    except Interrupted:
-        if stdin_file:
-            stdin_fh.close()
-        raise
     pumps = [threading.Thread(target=_pump, args=(proc.stdout, events_path), daemon=True),
              threading.Thread(target=_pump, args=(proc.stderr, stderr_path), daemon=True)]
     for t in pumps:
@@ -1001,6 +1020,11 @@ def _run_body(agent: str, mode: str, args: argparse.Namespace, brief: str,
                                "detail": f"worktree {worktree} no longer exists", "duration_s": 0})
             branch, base_sha = resume["branch"], resume["base_sha"]
             cwd = worktree
+        elif resume["mode"] == "task" and resume["base_sha"]:
+            # An --in-place task: keep reporting changes against the original base.
+            args.in_place = True
+            base_sha = resume["base_sha"]
+            cwd = Path(resume["cwd"]) if resume["cwd"] else cwd
     elif mode == "task" and not args.in_place:
         if not shutil.which("git"):
             return finish({"status": "unavailable", "failure_class": "no_git",
@@ -1355,7 +1379,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, _on_signal)
     try:
         return args.func(args)

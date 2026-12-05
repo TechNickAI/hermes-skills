@@ -321,6 +321,41 @@ def main() -> int:
           f"rc={p.returncode} left={left} err={err[-300:]}")
     (bindir / "fake.json").write_text(json.dumps({"mode": "ok", "log": env["FAKE_LOG"]}))
 
+    for label, argv_extra in (("panel", ["review", "--agents", "claude,codex"]),
+                              ("single task", ["run", "claude", "--mode", "task"])):
+        for slow in (0, 6):
+            (bindir / "fake.json").write_text(json.dumps({"mode": "hang", "log": env["FAKE_LOG"],
+                                                          "slow_preflight": slow}))
+            p = subprocess.Popen([sys.executable, str(SCRIPT), *argv_extra, "--prompt", "x", "--cwd", str(repo),
+                                  "--timeout", "120"], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            _t2.sleep(3)
+            p.send_signal(_sig2.SIGINT)
+            try:
+                out, err = p.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, err = p.communicate()
+            _t2.sleep(slow + 2)
+            left = subprocess.run(["pgrep", "-f", str(bindir)], capture_output=True, text=True).stdout.strip()
+            rows = json.loads(ca(env, "runs", "--json").stdout)
+            stuck = [x["id"] for x in rows if x["status"] == "running"]
+            check(f"SIGINT ({label}, {'preflight' if slow else 'worker'}): nothing left running",
+                  not left and not stuck and "Traceback" not in err,
+                  f"rc={p.returncode} left={left} stuck={stuck} err={err[-300:]}")
+    (bindir / "fake.json").write_text(json.dumps({"mode": "ok", "log": env["FAKE_LOG"]}))
+
+    ip = root / "inplace"
+    subprocess.run(["git", "clone", "-q", str(repo), str(ip)], check=True)
+    r = ca(env, "run", "codex", "--mode", "task", "--in-place", "--prompt", "x", "--cwd", str(ip), "--json")
+    first = json.loads(r.stdout)
+    (ip / "added_between.txt").write_text("x\n")
+    r = ca(env, "run", "--resume", first["run_id"], "--prompt", "more", "--json")
+    res = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    check("resumed --in-place task still reports changes vs the original base",
+          r.returncode == 0 and "added_between.txt" in json.dumps(res.get("changes", {}))
+          and res.get("base_sha") == first.get("base_sha"), r.stdout[-500:] + r.stderr[-300:])
+
     print(f"\n{'ALL PASS' if not FAILED else str(len(FAILED)) + ' FAILED'}")
     return 1 if FAILED else 0
 
