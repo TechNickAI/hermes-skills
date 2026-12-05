@@ -11,7 +11,7 @@
 #   use_when              the trigger conditions, for selective installation
 _generated_by: scripts/generate_manifest.py
 _do_not_edit: Regenerate with `python scripts/generate_manifest.py`; CI checks it.
-count: 37
+count: 38
 packs:
 - core
 - engineering
@@ -521,6 +521,34 @@ skills:
   - triage
   - automation
   path: skills/engineering/address-pr-comments
+- name: coding-agents
+  pack: engineering
+  version: 1.1.0
+  scope: solo
+  summary: One script runs any of them headless with a brief, in your checkout or a fresh worktree, and skips agents that are missing or logged out.
+  use_when: handing coding work, code review, debugging, or a second opinion to Claude Code, Codex CLI, or Antigravity CLI.
+  requires:
+  - At least one of the claude, codex or agy CLIs, installed and signed in
+  - git
+  works_out_of_the_box: false
+  compatibility: Agent Skills standard
+  claude_compat: native
+  claude_note: Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
+  size:
+    files: 4
+    bytes_skill_md: 13959
+    bytes_total: 105465
+    approx_tokens_skill_md: 3490
+    approx_tokens_total: 26366
+  tags:
+  - coding-agent
+  - claude-code
+  - codex
+  - antigravity
+  - code-review
+  - delegation
+  - worktree
+  path: skills/engineering/coding-agents
 - name: diagram-rendering
   pack: engineering
   version: 1.1.0
