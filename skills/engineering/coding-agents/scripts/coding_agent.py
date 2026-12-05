@@ -46,7 +46,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 AGENTS = ("claude", "codex", "agy")
 FAMILY = {"claude": "anthropic", "codex": "openai", "agy": "google"}
@@ -89,11 +89,22 @@ FAILURE_PATTERNS: List[Tuple[str, re.Pattern]] = [
 FAILURE_TTL_S = {"banned": UNAVAILABLE_TTL_S, "auth": 3600, "spawn_failed": 3600}
 
 
+class UsageError(Exception):
+    """Bad input from the caller (missing file, unknown agent, bad --cwd). Exit 2."""
+
+
 class Interrupted(Exception):
     """SIGTERM/SIGHUP from whoever runs this script (an agent's tool timeout, usually)."""
 
 
+_STOP = threading.Event()
+
+
 def _on_signal(signum, _frame):
+    # Runs in the main thread. Mark the stop, kill every live worker (panel seats run in
+    # other threads and cannot receive this exception), then unwind the main thread.
+    _STOP.set()
+    _kill_all_live()
     raise Interrupted(signal.Signals(signum).name)
 
 
@@ -227,6 +238,9 @@ def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
     try:
         out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
+    except (KeyboardInterrupt, Interrupted):
+        _kill_tree(p)
+        raise
     except subprocess.TimeoutExpired:
         _kill_tree(p)
         try:
@@ -310,7 +324,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     rows = [inspect_agent(a, args.allow_metered) for a in agents]
     if args.probe:
         for row in rows:
-            if row.get("status") in ("ready", "unknown") or args.retry:
+            if row.get("status") in ("ready", "unknown") or (args.retry and row.get("cached_failure")):
                 row["probe"] = probe(row["agent"], args.allow_metered)
                 if row["probe"]["status"] != "ok":
                     row["status"] = "unavailable"
@@ -334,15 +348,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print(f"        probe: {p['status']} in {p['duration_s']}s"
                       + (f" ({p['failure_class']})" if p['status'] != 'ok' else ""))
         ready = [r["agent"] for r in rows if r.get("status") == "ready"]
+        maybe = [r["agent"] for r in rows if r.get("status") == "unknown"]
         if not shutil.which("git"):
             print("WARNING: git is not on PATH; task mode needs it (review mode works without).")
         if ready:
             fams = sorted({FAMILY[a] for a in ready})
             print(f"usable: {', '.join(ready)}  (model families: {', '.join(fams)})")
+        elif maybe:
+            print(f"usable: maybe {', '.join(maybe)} (status could not be read; `doctor --probe` settles it)")
         else:
             print(f"usable: none. {NO_AGENT_HINT}")
         print(f"state: {state_root()}")
-    return EXIT_OK if any(r.get("status") == "ready" for r in rows) else EXIT_UNAVAILABLE
+    return EXIT_OK if any(r.get("status") in ("ready", "unknown") for r in rows) else EXIT_UNAVAILABLE
 
 
 def probe(agent: str, allow_metered: bool) -> Dict[str, Any]:
@@ -739,6 +756,18 @@ def classify(text: str) -> str:
     return "error"
 
 
+# Live worker processes, so a signal during a parallel panel can stop all of them.
+_LIVE: Dict[int, subprocess.Popen] = {}
+_LIVE_LOCK = threading.Lock()
+
+
+def _kill_all_live() -> None:
+    with _LIVE_LOCK:
+        procs = list(_LIVE.values())
+    for p in procs:
+        _kill_tree(p)
+
+
 def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[str],
             effort: Optional[str], timeout: int, allow_metered: bool, passthrough: List[str],
             run_dir: Path, resume_session: Optional[str]) -> Dict[str, Any]:
@@ -771,7 +800,11 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     except OSError as exc:
         if stdin_file:
             stdin_fh.close()
-        return {"status": "unavailable", "failure_class": "spawn_failed", "detail": str(exc), "duration_s": 0}
+        if isinstance(exc, (FileNotFoundError, PermissionError)) and not Path(argv[0]).exists():
+            return {"status": "unavailable", "failure_class": "not_installed", "detail": str(exc), "duration_s": 0}
+        return {"status": "failed", "failure_class": "spawn_error", "detail": str(exc), "duration_s": 0}
+    with _LIVE_LOCK:
+        _LIVE[proc.pid] = proc
     pumps = [threading.Thread(target=_pump, args=(proc.stdout, events_path), daemon=True),
              threading.Thread(target=_pump, args=(proc.stderr, stderr_path), daemon=True)]
     for t in pumps:
@@ -791,9 +824,13 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     finally:
         if stdin_file:
             stdin_fh.close()
+    with _LIVE_LOCK:
+        _LIVE.pop(proc.pid, None)
     for t in pumps:
         t.join(timeout=10)
     duration = round(time.time() - started, 1)
+    if _STOP.is_set():
+        raise Interrupted("SIGTERM")
 
     parsed = PARSERS[agent](read_events(events_path), run_dir)
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
@@ -845,7 +882,7 @@ def parse_agents(value: str) -> List[str]:
     agents = [a.strip() for a in value.split(",") if a.strip()]
     bad = [a for a in agents if a not in AGENTS]
     if bad:
-        raise SystemExit(f"unknown agent(s): {', '.join(bad)} (choose from {', '.join(AGENTS)})")
+        raise UsageError(f"unknown agent(s): {', '.join(bad)} (choose from {', '.join(AGENTS)})")
     return agents
 
 
@@ -853,10 +890,13 @@ def read_brief(args: argparse.Namespace) -> str:
     if getattr(args, "brief", None):
         if args.brief == "-":
             return sys.stdin.read()
-        return Path(args.brief).expanduser().read_text(encoding="utf-8")
+        try:
+            return Path(args.brief).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise UsageError(f"cannot read brief {args.brief}: {exc}") from exc
     if getattr(args, "prompt", None):
         return args.prompt
-    raise SystemExit("give the task with --brief FILE (or - for stdin) or --prompt TEXT")
+    raise UsageError("give the task with --brief FILE (or - for stdin) or --prompt TEXT")
 
 
 def preflight(agent: str, args: argparse.Namespace) -> Optional[Dict[str, Any]]:
@@ -907,10 +947,10 @@ def run_one(agent: str, mode: str, args: argparse.Namespace, brief: str,
                                                       indent=2, default=str), encoding="utf-8")
         return res
 
-    blocked = preflight(agent, args)  # also on resume: billing must be re-checked each run
-    if blocked:
-        return finish(blocked)
     try:
+        blocked = preflight(agent, args)  # also on resume: billing must be re-checked each run
+        if blocked:
+            return finish(blocked)
         return _run_body(agent, mode, args, brief, resume, run_id, cwd, row, finish, run_dir)
     except Interrupted as exc:
         return finish({"status": "failed", "failure_class": "interrupted",
@@ -935,6 +975,14 @@ def _run_body(agent: str, mode: str, args: argparse.Namespace, brief: str,
             branch, base_sha = resume["branch"], resume["base_sha"]
             cwd = worktree
     elif mode == "task" and not args.in_place:
+        if not shutil.which("git"):
+            return finish({"status": "unavailable", "failure_class": "no_git",
+                           "detail": "task mode needs git to make a worktree and git is not on PATH; "
+                                     "use --mode review, or --in-place in a scratch copy", "duration_s": 0})
+        if not repo_facts(cwd, None).get("is_git"):
+            return finish({"status": "failed", "failure_class": "not_a_repo",
+                           "detail": f"{cwd} is not a git repository; task mode needs one (or use --in-place)",
+                           "duration_s": 0})
         origin_dirty = repo_facts(cwd, None).get("dirty_count", 0)
         try:
             worktree, branch, base_sha = make_worktree(cwd, args.base, run_id, agent)
@@ -1010,25 +1058,33 @@ def warn_brief(brief: str) -> None:
               "agent could read itself; prefer file pointers.", file=sys.stderr)
 
 
+def check_cwd(args: argparse.Namespace) -> None:
+    cwd = Path(args.cwd).expanduser()
+    if not cwd.is_dir():
+        raise UsageError(f"--cwd {args.cwd} is not a directory")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     resume_row = None
     if args.resume:
         with db() as conn:
             resume_row = conn.execute("SELECT * FROM runs WHERE id=?", (args.resume,)).fetchone()
         if not resume_row or not resume_row["session_id"]:
-            raise SystemExit(f"no resumable run {args.resume!r} (need a finished run with a session id)")
+            raise UsageError(f"no resumable run {args.resume!r} (need a finished run with a session id)")
         args.agent, args.mode = resume_row["agent"], resume_row["mode"]
         args.cwd = resume_row["worktree"] or resume_row["cwd"]
     agents = parse_agents(args.agent or "auto")
+    check_cwd(args)
     brief = read_brief(args)
     warn_brief(brief)
     last: Dict[str, Any] = {}
     for i, agent in enumerate(agents):
         res = run_one(agent, args.mode, args, brief, resume_row)
         last = res
-        if res["status"] != "unavailable" or i == len(agents) - 1:
+        fallthrough = res["status"] == "unavailable" or res.get("failure_class") in ("quota", "auth")
+        if not fallthrough or i == len(agents) - 1:
             break
-        print(f"{agent} unavailable ({res.get('failure_class')}: {(res.get('detail') or '')[:160]}); "
+        print(f"{agent} {res['status']} ({res.get('failure_class')}: {(res.get('detail') or '')[:160]}); "
               f"falling through to {agents[i + 1]}", file=sys.stderr)
     if last.get("status") == "unavailable":
         last["fallback"] = NO_AGENT_HINT
@@ -1046,7 +1102,8 @@ def cmd_review(args: argparse.Namespace) -> int:
     if args.exclude_family:
         agents = [a for a in agents if FAMILY[a] != args.exclude_family]
     if not agents:
-        raise SystemExit("no agents left after --exclude-family")
+        raise UsageError("no agents left after --exclude-family")
+    check_cwd(args)
     brief = read_brief(args)
     warn_brief(brief)
     args.mode = "review"
@@ -1056,19 +1113,33 @@ def cmd_review(args: argparse.Namespace) -> int:
     def worker(a: str) -> None:
         try:
             results[a] = run_one(a, "review", args, brief)
+        except Interrupted as exc:
+            results[a] = {"agent": a, "mode": "review", "status": "failed", "failure_class": "interrupted",
+                          "detail": str(exc), "exit_code": EXIT_FAILED, "run_dir": ""}
         except Exception as exc:  # one seat must never sink the panel
             results[a] = {"agent": a, "mode": "review", "status": "failed", "failure_class": "internal",
                           "detail": repr(exc), "exit_code": EXIT_FAILED, "run_dir": ""}
 
-    threads = [threading.Thread(target=worker, args=(a,)) for a in agents]
+    threads = [threading.Thread(target=worker, args=(a,), daemon=True) for a in agents]
     for t in threads:
         t.start()
-    for t in threads:
-        t.join()
+    try:
+        for t in threads:
+            while t.is_alive():
+                t.join(timeout=0.5)
+    except Interrupted:
+        _kill_all_live()
+        for t in threads:
+            t.join(timeout=15)  # seats finalize their own ledger rows as "interrupted"
+        print("review panel interrupted; all workers stopped", file=sys.stderr)
+        return EXIT_FAILED
     ordered = [results[a] for a in agents]
     ok = [r for r in ordered if r["status"] == "ok"]
     if args.json:
-        print(json.dumps(ordered, indent=2, default=str))
+        payload: Dict[str, Any] = {"seats": ordered}
+        if not ok and all(r["status"] == "unavailable" for r in ordered):
+            payload["fallback"] = NO_AGENT_HINT
+        print(json.dumps(payload, indent=2, default=str))
     else:
         fams = sorted({FAMILY[r["agent"]] for r in ok})
         print(f"# Review panel: {len(ok)}/{len(ordered)} seats completed; families: {', '.join(fams) or 'none'}")
@@ -1105,7 +1176,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     with db() as conn:
         r = conn.execute("SELECT * FROM runs WHERE id=?", (args.run_id,)).fetchone()
     if not r:
-        raise SystemExit(f"no run {args.run_id}")
+        raise UsageError(f"no run {args.run_id}")
     meta = dict(r)
     rd = Path(r["run_dir"])
     result = (rd / "result.md").read_text(encoding="utf-8") if (rd / "result.md").exists() else ""
@@ -1261,8 +1332,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         signal.signal(sig, _on_signal)
     try:
         return args.func(args)
-    except KeyboardInterrupt:
+    except UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (KeyboardInterrupt, Interrupted):
+        _kill_all_live()
         return 130
+    except (OSError, sqlite3.Error) as exc:
+        print(f"error: {type(exc).__name__}: {exc} (state dir: set CODING_AGENTS_HOME to a writable "
+              "directory)", file=sys.stderr)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

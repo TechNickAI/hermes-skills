@@ -249,6 +249,56 @@ def main() -> int:
     r = ca(e4, "review", "--prompt", "x", "--cwd", str(repo))
     check("panel with one family says single-family", r.returncode == 0 and "single-family" in r.stdout, r.stdout)
 
+    # --- second review round regressions
+    r = ca(env, "run", "codex", "--cwd", str(root / "nope"), "--prompt", "x")
+    check("bad --cwd is a usage error (exit 2), no traceback", r.returncode == 2 and "Traceback" not in r.stderr
+          and "not a directory" in r.stderr, r.stdout + r.stderr)
+    r = ca(env, "doctor", "--json")
+    check("bad --cwd did not mark codex unavailable", [x for x in json.loads(r.stdout) if x["agent"] == "codex"][0]
+          ["status"] == "ready", r.stdout)
+    r = ca(env, "run", "codex", "--brief", str(root / "missing.md"), "--cwd", str(repo))
+    check("missing brief file is exit 2, no traceback", r.returncode == 2 and "Traceback" not in r.stderr, r.stderr)
+    r = ca(env, "run", "nosuch", "--prompt", "x", "--cwd", str(repo))
+    check("unknown agent is exit 2", r.returncode == 2, r.stderr)
+
+    r = ca(env, "doctor", "--probe", "--retry", "--json", mode="apikey")
+    cx = [x for x in json.loads(r.stdout) if x["agent"] == "codex"][0]
+    check("doctor --probe --retry never probes a metered (API-key) login", "probe" not in cx
+          and cx["status"] == "unavailable", str(cx))
+
+    r = ca(env, "run", "claude,codex", "--prompt", "x", "--cwd", str(repo), mode="quota")
+    check("fallback list moves past a quota wall", "falling through to codex" in r.stderr, r.stdout + r.stderr)
+
+    nogit = root / "nogit-bin"
+    nogit.mkdir(exist_ok=True)
+    for n in ("python3",):
+        pass
+    e5 = dict(env, PATH=str(Path(env["FAKE_BINDIR"])) + ":" + str(nogit))
+    r = subprocess.run([sys.executable, str(SCRIPT), "run", "codex", "--mode", "task", "--prompt", "x",
+                        "--cwd", str(repo)], env=e5, capture_output=True, text=True, timeout=60)
+    check("task without git: exit 3 unavailable with a clear reason", r.returncode == 3 and "no_git" in r.stdout,
+          r.stdout + r.stderr)
+
+    import signal as _sig2, time as _t2
+    bindir = Path(env["FAKE_BINDIR"])
+    (bindir / "fake.json").write_text(json.dumps({"mode": "hang", "log": env["FAKE_LOG"]}))
+    p = subprocess.Popen([sys.executable, str(SCRIPT), "review", "--agents", "claude,codex", "--prompt", "x",
+                          "--cwd", str(repo), "--timeout", "120"], env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    _t2.sleep(5)
+    p.send_signal(_sig2.SIGTERM)
+    try:
+        out, err = p.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+    _t2.sleep(1)
+    left = subprocess.run(["pgrep", "-f", str(bindir)], capture_output=True, text=True).stdout.strip()
+    rows = json.loads(ca(env, "runs", "--json").stdout)
+    check("SIGTERM during a panel stops every seat, no traceback, no running rows",
+          not left and "Traceback" not in err and all(x["status"] != "running" for x in rows),
+          f"rc={p.returncode} left={left} err={err[-400:]} running={[x['id'] for x in rows if x['status']=='running']}")
+
     print(f"\n{'ALL PASS' if not FAILED else str(len(FAILED)) + ' FAILED'}")
     return 1 if FAILED else 0
 

@@ -64,9 +64,11 @@ $CA doctor --probe            # also send one tiny prompt each (catches bans, qu
 $CA runs                      # ledger of recent runs
 ```
 
-Exit codes: `0` ok, `3` unavailable (not installed, logged out, banned, or a metered key
-refused), `4` failed, `5` timeout. Only `0` means the worker finished. On `3`, fall back.
-On `4` or `5`, read the detail: it is a real failure, not a missing tool.
+Exit codes: `0` ok, `2` usage error (bad path or flag), `3` unavailable (not installed,
+logged out, banned, a metered key refused, or no git for task mode), `4` failed, `5`
+timeout. Only `0` means the worker finished. On `3`, fall back. On `4` or `5`, read the
+detail. A quota wall (`failure_class: quota`) is the common one, and `auto` or a comma
+list already moved on to the next agent before reporting it.
 
 ## Decide first: coding agent CLI, or a plain subagent?
 
@@ -224,7 +226,7 @@ agents, start a new run with a brief describing the current state and the diff.
 - **Running two tasks in one checkout.** Keep the default worktree for parallel work;
   `--in-place` is for a single worker.
 - **Large briefs to Antigravity.** `agy` takes the prompt on the command line. Keep
-  briefs small and point at files; the script refuses briefs over about 200 KB.
+  briefs small and point at files; the script refuses prompts over 100 KB.
 - **Assuming a login is fine because the binary exists.** `doctor` checks login state;
   `doctor --probe` proves the account can actually run a prompt. A suspended account can
   still pass a quota or status check, and only a real prompt shows the ban.
