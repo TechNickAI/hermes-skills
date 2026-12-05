@@ -70,6 +70,10 @@ timeout. Only `0` means the worker finished. On `3`, fall back. On `4` or `5`, r
 detail. A quota wall (`failure_class: quota`) is the common one, and `auto` or a comma
 list already moved on to the next agent before reporting it.
 
+For machine-readable output add `--json`. `run` prints one result object (with a
+`fallback` field when nothing was usable). `review` prints `{"seats": [...]}`, one result
+per seat, plus `fallback` when every seat was unavailable.
+
 ## Decide first: coding agent CLI, or a plain subagent?
 
 The CLI is the right tool when **the work needs the repository**:

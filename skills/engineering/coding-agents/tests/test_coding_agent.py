@@ -42,6 +42,9 @@ if log:
                              "has_ssh_sock": "SSH_AUTH_SOCK" in os.environ,
                              "stdin": STDIN}) + "\n")
 mode = _cfg.get("mode", "ok")
+if _cfg.get("slow_preflight"):
+    import time as _t0
+    _t0.sleep(_cfg["slow_preflight"]) if args[:1] in (["--version"], ["login"], ["auth"]) else None
 if args[:1] == ["--version"]:
     print(f"{name} 9.9.9"); sys.exit(0)
 if name == "claude" and args[:2] == ["auth", "status"]:
@@ -298,6 +301,25 @@ def main() -> int:
     check("SIGTERM during a panel stops every seat, no traceback, no running rows",
           not left and "Traceback" not in err and all(x["status"] != "running" for x in rows),
           f"rc={p.returncode} left={left} err={err[-400:]} running={[x['id'] for x in rows if x['status']=='running']}")
+
+    (bindir / "fake.json").write_text(json.dumps({"mode": "hang", "log": env["FAKE_LOG"], "slow_preflight": 6}))
+    p = subprocess.Popen([sys.executable, str(SCRIPT), "review", "--agents", "claude,codex", "--prompt", "x",
+                          "--cwd", str(repo), "--timeout", "120"], env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    _t2.sleep(3)
+    p.send_signal(_sig2.SIGTERM)
+    try:
+        out, err = p.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+    _t2.sleep(9)  # past the slow preflight: a worker spawned after the stop would be alive now
+    left = subprocess.run(["pgrep", "-f", str(bindir)], capture_output=True, text=True).stdout.strip()
+    rows = json.loads(ca(env, "runs", "--json").stdout)
+    check("SIGTERM during preflight: no worker launches afterwards, no running rows",
+          not left and "Traceback" not in err and all(x["status"] != "running" for x in rows),
+          f"rc={p.returncode} left={left} err={err[-300:]}")
+    (bindir / "fake.json").write_text(json.dumps({"mode": "ok", "log": env["FAKE_LOG"]}))
 
     print(f"\n{'ALL PASS' if not FAILED else str(len(FAILED)) + ' FAILED'}")
     return 1 if FAILED else 0

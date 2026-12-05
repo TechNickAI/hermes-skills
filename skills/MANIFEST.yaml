@@ -536,10 +536,10 @@ skills:
   claude_note: Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.
   size:
     files: 4
-    bytes_skill_md: 13426
-    bytes_total: 95086
-    approx_tokens_skill_md: 3356
-    approx_tokens_total: 23772
+    bytes_skill_md: 13657
+    bytes_total: 97896
+    approx_tokens_skill_md: 3414
+    approx_tokens_total: 24474
   tags:
   - coding-agent
   - claude-code

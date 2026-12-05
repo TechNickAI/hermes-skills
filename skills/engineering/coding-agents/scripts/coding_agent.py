@@ -97,9 +97,6 @@ class Interrupted(Exception):
     """SIGTERM/SIGHUP from whoever runs this script (an agent's tool timeout, usually)."""
 
 
-_STOP = threading.Event()
-
-
 def _on_signal(signum, _frame):
     # Runs in the main thread. Mark the stop, kill every live worker (panel seats run in
     # other threads and cannot receive this exception), then unwind the main thread.
@@ -229,6 +226,8 @@ def child_env(agent: str, allow_metered: bool, passthrough: List[str]) -> Dict[s
 
 def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
           cwd: Optional[str] = None) -> Tuple[int, str, str]:
+    if _STOP.is_set():
+        raise Interrupted("stopped")
     try:
         p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -236,6 +235,7 @@ def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
     except OSError as exc:
         return 127, "", str(exc)
     try:
+        _register(p)
         out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
     except (KeyboardInterrupt, Interrupted):
@@ -248,6 +248,8 @@ def quick(cmd: List[str], env: Dict[str, str], timeout: float = 30,
         except (subprocess.TimeoutExpired, ValueError):
             pass
         return 124, "", f"timed out after {timeout}s"
+    finally:
+        _unregister(p)
 
 
 # --------------------------------------------------------------------------- doctor
@@ -756,16 +758,36 @@ def classify(text: str) -> str:
     return "error"
 
 
-# Live worker processes, so a signal during a parallel panel can stop all of them.
+# Set by the signal handler; every launch point checks it so nothing starts after a stop.
+_STOP = threading.Event()
+# Live child processes (workers and preflight probes), so a signal can stop all of them.
 _LIVE: Dict[int, subprocess.Popen] = {}
-_LIVE_LOCK = threading.Lock()
+_LIVE_LOCK = threading.RLock()
 
 
 def _kill_all_live() -> None:
+    procs = list(_LIVE.values())  # dict copy is atomic under the GIL; no lock in a signal path
+    killers = [threading.Thread(target=_kill_tree, args=(p,), daemon=True) for p in procs]
+    for t in killers:
+        t.start()
+    for t in killers:
+        t.join(timeout=20)
+
+
+def _register(proc: subprocess.Popen) -> None:
+    """Track a child so an interrupt can kill it; kill it at once if a stop already landed."""
     with _LIVE_LOCK:
-        procs = list(_LIVE.values())
-    for p in procs:
-        _kill_tree(p)
+        _LIVE[proc.pid] = proc
+    if _STOP.is_set():
+        _kill_tree(proc)
+        with _LIVE_LOCK:
+            _LIVE.pop(proc.pid, None)
+        raise Interrupted("stopped before start")
+
+
+def _unregister(proc: subprocess.Popen) -> None:
+    with _LIVE_LOCK:
+        _LIVE.pop(proc.pid, None)
 
 
 def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[str],
@@ -791,6 +813,8 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     if agent == "claude" and hasattr(os, "geteuid") and os.geteuid() == 0:
         env.setdefault("IS_SANDBOX", "1")
     events_path, stderr_path = run_dir / "events.jsonl", run_dir / "stderr.log"
+    if _STOP.is_set():
+        raise Interrupted("stopped before start")
     started = time.time()
     stdin_fh = open(stdin_file, "r", encoding="utf-8") if stdin_file else subprocess.DEVNULL
     try:
@@ -803,8 +827,12 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
         if isinstance(exc, (FileNotFoundError, PermissionError)) and not Path(argv[0]).exists():
             return {"status": "unavailable", "failure_class": "not_installed", "detail": str(exc), "duration_s": 0}
         return {"status": "failed", "failure_class": "spawn_error", "detail": str(exc), "duration_s": 0}
-    with _LIVE_LOCK:
-        _LIVE[proc.pid] = proc
+    try:
+        _register(proc)
+    except Interrupted:
+        if stdin_file:
+            stdin_fh.close()
+        raise
     pumps = [threading.Thread(target=_pump, args=(proc.stdout, events_path), daemon=True),
              threading.Thread(target=_pump, args=(proc.stderr, stderr_path), daemon=True)]
     for t in pumps:
@@ -824,8 +852,7 @@ def execute(*, agent: str, mode: str, cwd: Path, prompt: str, model: Optional[st
     finally:
         if stdin_file:
             stdin_fh.close()
-    with _LIVE_LOCK:
-        _LIVE.pop(proc.pid, None)
+    _unregister(proc)
     for t in pumps:
         t.join(timeout=10)
     duration = round(time.time() - started, 1)
@@ -1086,7 +1113,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             break
         print(f"{agent} {res['status']} ({res.get('failure_class')}: {(res.get('detail') or '')[:160]}); "
               f"falling through to {agents[i + 1]}", file=sys.stderr)
-    if last.get("status") == "unavailable":
+    if last.get("status") == "unavailable" and last.get("failure_class") != "no_git":
         last["fallback"] = NO_AGENT_HINT
     if args.json:
         print(json.dumps(last, indent=2, default=str))
@@ -1113,7 +1140,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     def worker(a: str) -> None:
         try:
             results[a] = run_one(a, "review", args, brief)
-        except Interrupted as exc:
+        except Interrupted as exc:  # also raised by a stop that landed during preflight
             results[a] = {"agent": a, "mode": "review", "status": "failed", "failure_class": "interrupted",
                           "detail": str(exc), "exit_code": EXIT_FAILED, "run_dir": ""}
         except Exception as exc:  # one seat must never sink the panel
@@ -1338,9 +1365,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     except (KeyboardInterrupt, Interrupted):
         _kill_all_live()
         return 130
+    except BrokenPipeError:
+        return EXIT_OK
     except (OSError, sqlite3.Error) as exc:
-        print(f"error: {type(exc).__name__}: {exc} (state dir: set CODING_AGENTS_HOME to a writable "
-              "directory)", file=sys.stderr)
+        hint = ""
+        if isinstance(exc, (PermissionError, sqlite3.OperationalError)) or getattr(exc, "errno", 0) == 30:
+            hint = " (if this is the state dir, set CODING_AGENTS_HOME to a writable directory)"
+        print(f"error: {type(exc).__name__}: {exc}{hint}", file=sys.stderr)
         return EXIT_FAILED
 
 
