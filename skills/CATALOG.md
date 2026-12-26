@@ -390,6 +390,19 @@ differentiator — say so out loud), `unsupported` (never recommend it in Claude
 - **Size:** 9,071 B body, loaded when the skill triggers (~2,268 tokens); 215,635 B across 10 file(s) total
 - **Path:** `skills/engineering/scheduled-job-runner`
 
+## software-development-lifecycle
+
+- **Pack:** engineering
+- **Scope:** solo
+- **What it does:** Carries a change from request to verified deploy, matches planning, review and testing effort to what it could break, and stops review rounds that are not converging.
+- **Use when:** changing a repo (code, config or docs) or fixing an outage or hotfix.
+- **Prerequisites:** git, gh CLI, authenticated
+- **Works without setup:** No
+- **Compatibility:** Agent Skills standard
+- **Claude:** native — Runtime-agnostic delivery process; needs only git and an authenticated gh CLI.
+- **Size:** 14,406 B body, loaded when the skill triggers (~3,602 tokens); 46,543 B across 12 file(s) total
+- **Path:** `skills/engineering/software-development-lifecycle`
+
 ## stop-the-noise
 
 - **Pack:** engineering
