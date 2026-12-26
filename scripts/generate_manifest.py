@@ -176,6 +176,10 @@ CLAUDE_COMPAT = {
     "mob-check": ("native", "Works in Claude with no additional setup."),
     "trust-framework": ("native", "Portable governance rules; no runtime dependency."),
     "address-pr-comments": ("native", "Works in Claude Code with an authenticated gh CLI."),
+    "software-development-lifecycle": (
+        "native",
+        "Runtime-agnostic delivery process; needs only git and an authenticated gh CLI.",
+    ),
     "coding-agents": (
         "native",
         "Stdlib script drives the claude, codex and agy CLIs; Claude Code can call it to reach Codex or Antigravity.",

@@ -11,7 +11,7 @@
 #   use_when              the trigger conditions, for selective installation
 _generated_by: scripts/generate_manifest.py
 _do_not_edit: Regenerate with `python scripts/generate_manifest.py`; CI checks it.
-count: 38
+count: 39
 packs:
 - core
 - engineering
@@ -710,6 +710,32 @@ skills:
   - pep723
   - alerting
   path: skills/engineering/scheduled-job-runner
+- name: software-development-lifecycle
+  pack: engineering
+  version: 1.0.0
+  scope: solo
+  summary: Carries a change from request to verified deploy, matches planning, review and testing effort to what it could break, and stops review rounds that are not converging.
+  use_when: changing a repo (code, config or docs) or fixing an outage or hotfix.
+  requires:
+  - git
+  - gh CLI, authenticated
+  works_out_of_the_box: false
+  compatibility: Agent Skills standard
+  claude_compat: native
+  claude_note: Runtime-agnostic delivery process; needs only git and an authenticated gh CLI.
+  size:
+    files: 12
+    bytes_skill_md: 14406
+    bytes_total: 46543
+    approx_tokens_skill_md: 3602
+    approx_tokens_total: 11636
+  tags:
+  - software-development
+  - planning
+  - code-review
+  - testing
+  - delivery
+  path: skills/engineering/software-development-lifecycle
 - name: stop-the-noise
   pack: engineering
   version: 1.0.0
